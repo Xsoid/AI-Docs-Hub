@@ -326,20 +326,8 @@ def load_index(project: str) -> dict[str, Any]:
     return json.loads(config.index_path.read_text(encoding="utf-8"))
 
 
-def _blocked_source_paths(index: dict[str, Any]) -> set[str]:
-    """Extract source paths blocked by security scan from index metadata."""
-    security = index.get("security", {})
-    secret_scan = security.get("secret_scan", {})
-    blocked = secret_scan.get("blocked", [])
-    return {str(b["source_path"]) for b in blocked if "source_path" in b}
-
-
 def search_index(project: str, query: str, limit: int = 8, path_filter: str | None = None, min_confidence: float = 0.0) -> dict[str, Any]:
     index = load_index(project)
-    # Security invalidation: filter out chunks from blocked sources
-    blocked = _blocked_source_paths(index)
-    if blocked:
-        index["chunks"] = [c for c in index["chunks"] if c.get("source_path") not in blocked]
     chunks = list(index.get("chunks") or [])
     if path_filter:
         path_filter_lower = path_filter.lower()
@@ -431,26 +419,13 @@ def read_project_doc(project: str, source_path: str) -> dict[str, Any]:
     errors = [issue for issue in issues if issue["level"] == "error"]
     if errors:
         messages = "; ".join(issue["message"] for issue in errors)
-        raise ValueError(f"Invalid project config '{project}': {messages}")
+        raise ValueError(f"Invalid project config {project}: {messages}")
     rel = source_path.strip().lstrip("/")
     source_plan = build_source_plan(config)
     if is_excluded(rel, source_plan.exclude):
         raise PermissionError(f"Refusing to read excluded path: {source_path}")
     if not is_included(rel, source_plan.include):
         raise PermissionError(f"Path is not allowed by include rules: {source_path}")
-    # Security invalidation: refuse to read documents that were blocked
-    # by a previous security scan — the index knows about them and they
-    # must not be served even if the underlying file still exists on disk.
-    try:
-        index = load_index(project)
-        blocked = _blocked_source_paths(index)
-        if rel in blocked:
-            raise PermissionError(
-                f"Refusing to read path '{rel}': source was blocked by security scan "
-                "in a previous index publication and is not served"
-            )
-    except FileNotFoundError:
-        pass  # No index yet; fall through to normal read
     path = safe_resolve(config.root, rel)
     if not path.exists() or not path.is_file():
         raise FileNotFoundError(f"Document not found: {source_path}")
