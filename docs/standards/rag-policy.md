@@ -50,6 +50,37 @@ storage/index/{project}_log.jsonl
 
 Эти файлы являются runtime/generated artifacts и не редактируются вручную как документация.
 
+## Atomic Publication
+
+`build_index` в `rag/lite.py` публикует индекс через `tempfile.mkstemp` → `os.fdopen` → `os.fsync` → `os.replace`.
+
+- `os.replace` атомарен на POSIX: читатели всегда видят либо старый, либо новый полный индекс.
+- Предыдущий индекс не удаляется до успешной `os.replace`.
+- При ошибке создания temp-файла, записи, fsync или `os.replace` — предыдущий индекс остаётся побайтово неизменным.
+- Файловый дескриптор от `mkstemp` гарантированно закрывается при любой ошибке.
+- Временные файлы удаляются в `except` обработчике.
+- `reindex=True` не вызывает `config.index_path.unlink()` — индекс удаляется только при успешной публикации нового.
+
+**Гарантии:** readers получают полные индексы при crash, disk full, OOM и concurrent process index. Гарантия не распространяётся на partial reads из-за concurrent indexing от Issue #19 (межпроцессная сериализация).
+
+## Security Invalidation
+
+При индексации secret scan находит небезопасные файлы и записывает их в `index.security.secret_scan.blocked`.
+
+- `search_index` фильтрует chunks из заблокированных source paths перед BM25 ранжированием.
+- `read_project_doc` отказывается читать заблокированные источники (возвращает `PermissionError`).
+- При обычной I/O ошибке индексации — предыдущий индекс сохраняется (fail-open для существующих безопасных документов).
+- При обнаружении нарушения безопасности — запрещённый контент блокируется (fail-closed).
+
+## Corrupted Index Recovery
+
+`load_index` возвращает `JSONDecodeError` или `UnicodeDecodeError` при повреждённом индексе.
+
+- Diagnostic: ошибка чтения индекса видна в `make hub-status` как `invalid` status.
+- Dashboard action `rag.reindex` инициирует переиндексацию.
+- После успешной переиндексации поиск восстанавливается.
+- Повреждённый индекс не выдаёт некорректный контент — `json.loads` бросает исключение.
+
 ## Watch Mode
 
 ```sh
