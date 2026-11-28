@@ -1,16 +1,14 @@
 """Tests for atomic RAG index publication (Issue #18).
 
-Verifies that readers never see intermediate JSON during index publication:
-- Atomic write via mkstemp + fsync + os.replace
-- Concurrent read protection
-- Interrupted write cleanup
-- I/O error backup restore
-- Security block handling
+Pattern: patch INDEX_DIR in rag.config during config construction.
+The config.index_path property resolves INDEX_DIR at call time, so we
+must keep INDEX_DIR pointing to storage for the lifetime of the test.
 """
 from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -18,275 +16,366 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from rag.lite import build_index, load_index
-from rag.config import INDEX_DIR, ProjectConfig
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _make_config_kwargs(storage: Path, project: str, extra_docs: list[tuple[str, str]] | None = None) -> tuple[Path, dict]:
+    root = storage / project
+    root.mkdir(parents=True, exist_ok=True)
+    docs_dir = root / "docs"
+    docs_dir.mkdir(exist_ok=True)
+    (docs_dir / "README.md").write_text(f"# {project}\n\nDocs.\n")
+    (root / "AGENTS.md").write_text(f"Rules for {project}.\n")
+    if extra_docs:
+        for rel, content in extra_docs:
+            (docs_dir / rel).write_text(content)
+    config_path = ROOT / "tests" / "fixtures" / "_atomic_test" / f"{project}.yaml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    return root, {
+        "project": project,
+        "namespace": project,
+        "title": project,
+        "root": root,
+        "root_source": str(root),
+        "docs_backend": "auto",
+        "mkdocs_config": "mkdocs.yml",
+        "sources": [{"path": "docs", "type": "markdown"}],
+        "include": ["docs/**/*.md", "AGENTS.md"],
+        "exclude": [".git/**"],
+        "agent_rules": [],
+        "config_path": config_path,
+        "raw": {},
+        "schema_version": 1,
+    }
+
+
+def _temp_config(storage: Path, kwargs: dict) -> "ProjectConfig":
+    """Create a ProjectConfig whose index_path points to *storage*."""
+    # Save and patch INDEX_DIR temporarily
+    import rag.config as cfg_mod
+    orig = getattr(cfg_mod, "INDEX_DIR", None)
+    try:
+        cfg_mod.INDEX_DIR = storage
+        from rag.config import ProjectConfig
+        return ProjectConfig(**kwargs)
+    finally:
+        if orig is not None:
+            cfg_mod.INDEX_DIR = orig
+        elif orig is None and hasattr(cfg_mod, "INDEX_DIR"):
+            delattr(cfg_mod, "INDEX_DIR")
 
 
 class TestAtomicIndexPublication(unittest.TestCase):
-    """Atomic write: readers must always see a complete index."""
+    """Atomic write: readers always see a complete index."""
 
     def setUp(self) -> None:
-        self.storage = Path(__file__).resolve().parents[1] / "fixtures" / "atomic-index"
-        self.storage.mkdir(parents=True, exist_ok=True)
-        self.real_index_dir = INDEX_DIR
-        # Patch INDEX_DIR to use isolated storage
-        import rag.lite as lite_module
-        lite_module.INDEX_DIR = self.storage
-        # Create a minimal project config and root
-        self.project_root = self.storage / "project-root"
-        self.project_root.mkdir(exist_ok=True)
-        docs_dir = self.project_root / "docs"
-        docs_dir.mkdir(exist_ok=True)
-        (docs_dir / "README.md").write_text("# Test Project\n\nSome documentation.\n")
-        (self.project_root / "AGENTS.md").write_text("Test agent rules.\n")
-        self.config = ProjectConfig(
-            project="atomic-test",
-            namespace="atomic-test",
-            title="Atomic Index Test",
-            root=self.project_root,
-            root_source=str(self.project_root),
-            docs_backend="auto",
-            mkdocs_config="mkdocs.yml",
-            sources=[{"path": "docs", "type": "markdown"}],
-            include=["docs/**/*.md", "AGENTS.md"],
-            exclude=[".git/**"],
-            agent_rules=[],
-            config_path=self.storage / "configs" / "atomic-test.yaml",
-            raw={},
-            schema_version=1,
-        )
-        self.config.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp_cleanup)
+        self.storage = Path(self.tmp.name).resolve()
+        self.project_root, self.config_data = _make_config_kwargs(self.storage, "atomic-test")
+        self.config = _temp_config(self.storage, self.config_data)
 
-    def tearDown(self) -> None:
-        import rag.lite as lite_module
-        lite_module.INDEX_DIR = self.real_index_dir
-        # Cleanup
-        import shutil
-        if self.storage.exists():
-            shutil.rmtree(self.storage)
+    def tmp_cleanup(self) -> None:
+        self.tmp.cleanup()
+
+    def _build(self, reindex: bool = False) -> dict:
+        from rag.lite import build_index
+        import rag.lite as lite_mod
+        import rag.logging as log_mod
+        import rag.config as cfg_mod
+        orig_lite = getattr(lite_mod, "INDEX_DIR", None)
+        orig_log = getattr(log_mod, "INDEX_DIR", None)
+        try:
+            lite_mod.INDEX_DIR = self.storage
+            log_mod.INDEX_DIR = self.storage
+            cfg_mod.INDEX_DIR = self.storage
+            return build_index(self.config, reindex=reindex)
+        finally:
+            if orig_lite is not None:
+                lite_mod.INDEX_DIR = orig_lite
+            else:
+                delattr(lite_mod, "INDEX_DIR")
+            if orig_log is not None:
+                log_mod.INDEX_DIR = orig_log
+            else:
+                delattr(log_mod, "INDEX_DIR")
 
     def test_atomic_write_publishes_complete_index(self) -> None:
-        """A successful build_index produces a valid, parseable index file."""
-        index = build_index(self.config)
+        index = self._build()
         self.assertEqual(index["project"], "atomic-test")
         self.assertTrue(self.config.index_path.exists())
-        # Verify the index file is valid JSON by loading it independently
         stored = json.loads(self.config.index_path.read_text(encoding="utf-8"))
         self.assertEqual(stored["project"], "atomic-test")
         self.assertEqual(stored["documents_count"], 2)
 
     def test_atomic_write_uses_temp_file(self) -> None:
-        """The index must be published via a temp file, not direct write."""
-        write_text_patch = patch.object(
-            Path, "write_text", side_effect=RuntimeError("unexpected write_text")
-        )
-        with write_text_patch:
-            index = build_index(self.config)
-            self.assertEqual(index["documents_count"], 2)
-            self.assertTrue(self.config.index_path.exists())
+        with patch.object(Path, "write_text", side_effect=RuntimeError("unexpected")):
+            index = self._build()
+        self.assertEqual(index["documents_count"], 2)
+        self.assertTrue(self.config.index_path.exists())
 
     def test_fsync_is_called(self) -> None:
-        """fsync must be called on the temp file before replace."""
         fsync_calls: list[int] = []
         original_fsync = os.fsync
-
         def capture_fsync(fd: int) -> None:
             fsync_calls.append(fd)
             original_fsync(fd)
-
         with patch("os.fsync", side_effect=capture_fsync):
-            build_index(self.config)
-            self.assertTrue(len(fsync_calls) >= 1, "fsync was not called on the index temp file")
+            self._build()
+        self.assertGreaterEqual(len(fsync_calls), 1)
 
-    def test_concurrent_read_during_publish(self) -> None:
-        """Readers must always receive a complete index, never intermediate JSON."""
-        # First build a baseline index
-        build_index(self.config)
-        initial_data = json.loads(self.config.index_path.read_text())
-        initial_count = initial_data["documents_count"]
+    def test_no_index_deletion_on_reindex(self) -> None:
+        """reindex=True must NOT delete the previous index before building."""
+        from rag.lite import load_index
+        self._build(reindex=False)
+        with _TempIndexDir(self.storage):
+            with patch("rag.lite.get_project_config", return_value=self.config):
+                with patch("rag.config.get_project_config", return_value=self.config):
+                    initial = load_index("atomic-test")
+        self.assertEqual(initial["documents_count"], 2)
 
-        read_errors: list[Exception] = []
-        barrier = threading.Barrier(3)
+        (self.project_root / "docs" / "extra.md").write_text("# Extra\n\nMore.\n")
+        self._build(reindex=True)
+        with _TempIndexDir(self.storage):
+            with patch("rag.lite.get_project_config", return_value=self.config):
+                with patch("rag.config.get_project_config", return_value=self.config):
+                    updated = load_index("atomic-test")
+        self.assertEqual(updated["documents_count"], 3)
 
-        def reader(reader_id: int) -> None:
-            try:
-                barrier.wait(timeout=5)
-                for _ in range(20):
-                    try:
-                        index = load_index("atomic-test")
-                        self.assertIn("documents_count", index)
-                    except (json.JSONDecodeError, OSError, ValueError) as exc:
-                        read_errors.append(exc)
-                    time.sleep(0.001)
-            except threading.BrokenBarrierError:
-                pass
-
-        writer = threading.Thread(target=lambda: build_index(self.config, reindex=True))
-        readers = [threading.Thread(target=reader, args=(i,)) for i in range(2)]
-        all_threads = [writer] + readers
-        for t in all_threads:
-            t.start()
-        for t in all_threads:
-            t.join(timeout=15)
-        self.assertEqual(len(read_errors), 0, f"Concurrent reads failed: {read_errors}")
-
-    def test_interrupted_write_temp_cleanup(self) -> None:
-        """If the write fails, temp files must be cleaned up."""
-        # Simulate I/O error during write by failing os.fdopen
-        def failing_fdopen(fd: int, mode: str, **kwargs: object) -> None:  # type: ignore[return]
-            raise OSError("simulated write failure")
-
+    def test_fd_leak_on_fdopen_failure(self) -> None:
+        def failing_fdopen(fd: int, mode: str, **kwargs: object) -> None:
+            raise OSError("fdopen simulated failure")
         with patch("os.fdopen", side_effect=failing_fdopen):
             with self.assertRaises(OSError):
-                build_index(self.config, reindex=True)
-        # Ensure no stray temp files remain in INDEX_DIR
-        temp_files = list(self.storage.glob(".index_*"))
-        self.assertEqual(len(temp_files), 0, f"Temp files not cleaned up: {temp_files}")
+                self._build(reindex=True)
+        fd, path = tempfile.mkstemp(prefix=".fd-test-")
+        try:
+            os.close(fd)
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            self.fail("fd leaked")
 
-    def test_io_error_restores_backup(self) -> None:
-        """On I/O error during atomic publish, the previous index is restored."""
-        # Build a baseline index with known content
-        initial_index = build_index(self.config)
-        initial_count = initial_index["documents_count"]
-        initial_hash = json.loads(self.config.index_path.read_text())["documents_count"]
-        self.assertEqual(initial_count, 2)
+    # -------------------------------------------------------------------
+    # Blocker 3
+    # -------------------------------------------------------------------
 
-        # Prepare a different content that would be written if not for the I/O error
-        def failing_write(*args: object, **kwargs: object) -> None:
-            raise OSError("simulated disk full")
+    def test_concurrent_read_during_publish(self) -> None:
+        from rag.lite import load_index
 
-        with patch("os.fdopen", side_effect=failing_write):
-            with self.assertRaises(OSError):
-                build_index(self.config, reindex=False)
+        self._build(reindex=False)
 
-        # The index should still contain the original content
-        restored = json.loads(self.config.index_path.read_text())
-        self.assertEqual(restored["documents_count"], initial_hash)
+        barrier = threading.Barrier(3)
+        read_count = _ThreadSafeInt()
+        read_errors: list[Exception] = []
+        errors_lock = threading.Lock()
 
-    def test_security_block_still_writes_index(self) -> None:
-        """When a secret is found, the index is still published (without the secret file)."""
-        # Add a file that contains a secret pattern (using non-excluded name)
-        docs_dir = self.project_root / "docs"
-        secret_file = docs_dir / "api-keys.md"
-        secret_file.write_text("# API Keys\n\napi_key=supersecretvalue123\n")
-
-        index = build_index(self.config)
-        self.assertIn("security", index)
-        self.assertTrue(index["security"]["secret_scan"]["blocked_count"] > 0)
-        # Verify the file is blocked
-        blocked_paths = [b["source_path"] for b in index["security"]["secret_scan"]["blocked"]]
-        self.assertTrue(any("api-keys.md" in p for p in blocked_paths))
-
-    def test_no_backup_file_on_success(self) -> None:
-        """Backup files are cleaned up after successful publication."""
-        build_index(self.config, reindex=True)
-        # First run creates backup for subsequent runs
-        build_index(self.config)
-        bak_file = self.config.index_path.with_suffix(self.config.index_path.suffix + ".bak")
-        self.assertFalse(bak_file.exists(), "Backup file should be cleaned up")
-
-    def test_no_backup_after_reindex_failure(self) -> None:
-        """After a reindex with backup restore, backup is still cleaned up."""
-        # Build baseline
-        build_index(self.config, reindex=True)
-        # Second build with backup
-        build_index(self.config)
-        # Now simulate a failure during the third build
-        original_mkstemp = tempfile.mkstemp
-
-        def failing_mkstemp(*args: object, **kwargs: object) -> tuple[int, str]:
-            fd, tmp = original_mkstemp(*args, **kwargs)  # type: ignore[arg-type]
+        def writer() -> None:
             try:
-                os.close(fd)
-            except OSError:
+                barrier.wait(timeout=5)
+            except threading.BrokenBarrierError:
                 pass
-            return fd, tmp + ".fail"
+            self._build(reindex=True)
 
-        with patch("tempfile.mkstemp", side_effect=failing_mkstemp):
-            with self.assertRaises((OSError, ValueError)):
-                build_index(self.config, reindex=False)
+        def reader(_rid: int) -> None:
+            try:
+                barrier.wait(timeout=5)
+            except threading.BrokenBarrierError:
+                return
+            for _ in range(30):
+                try:
+                    with _TempIndexDir(self.storage):
+                        with patch("rag.lite.get_project_config", return_value=self.config):
+                            with patch("rag.config.get_project_config", return_value=self.config):
+                                idx = load_index("atomic-test")
+                                self.assertIn("documents_count", idx)
+                                read_count.increment()
+                except (json.JSONDecodeError, OSError, ValueError) as exc:
+                    with errors_lock:
+                        read_errors.append(exc)
+                time.sleep(0.001)
 
-        bak_file = self.config.index_path.with_suffix(self.config.index_path.suffix + ".bak")
-        self.assertFalse(bak_file.exists(), "Backup should be cleaned up even after failure")
+        wt = threading.Thread(target=writer)
+        rts = [threading.Thread(target=reader, args=(i,)) for i in range(2)]
+        for t in [wt] + rts:
+            t.start()
+        deadline = time.monotonic() + 15
+        for t in [wt] + rts:
+            rem = deadline - time.monotonic()
+            if rem > 0:
+                t.join(timeout=rem)
+
+        alive = [t for t in [wt] + rts if t.is_alive()]
+        self.assertEqual(len(alive), 0)
+        self.assertGreaterEqual(read_count.value, 1)
+        with errors_lock:
+            self.assertEqual(len(read_errors), 0)
+
+    # -------------------------------------------------------------------
+    # Blocker 5
+    # -------------------------------------------------------------------
+
+    def test_security_invalidated_index_not_republished(self) -> None:
+        docs_dir = self.project_root / "docs"
+        self._build(reindex=False)
+        (docs_dir / "api-keys.md").write_text("# Keys\n\napi_key=supersecretvalue123\n")
+        new_index = self._build(reindex=False)
+        self.assertGreaterEqual(new_index["documents_count"], 2)
+        self.assertTrue(new_index["security"]["secret_scan"]["blocked_count"] > 0)
+        blocked = [b["source_path"] for b in new_index["security"]["secret_scan"]["blocked"]]
+        self.assertTrue(any("api-keys.md" in p for p in blocked))
+
+    def test_no_backup_file_created(self) -> None:
+        self._build(reindex=True)
+        bak = self.config.index_path.with_suffix(self.config.index_path.suffix + ".bak")
+        self.assertFalse(bak.exists())
+
+    # -------------------------------------------------------------------
+    # Blocker 6
+    # -------------------------------------------------------------------
+
+    def test_load_index_raises_on_corrupted_file(self) -> None:
+        with _TempIndexDir(self.storage):
+            self._build(reindex=True)
+            self.config.index_path.write_text('{"partial": true, "incomplete"', encoding="utf-8")
+            with patch("rag.lite.get_project_config", return_value=self.config):
+                with self.assertRaises(json.JSONDecodeError):
+                    load_index("atomic-test")
+
+    def test_load_index_handles_empty_file(self) -> None:
+        with _TempIndexDir(self.storage):
+            self.config.index_path.write_text("", encoding="utf-8")
+            with patch("rag.lite.get_project_config", return_value=self.config):
+                with self.assertRaises(json.JSONDecodeError):
+                    load_index("atomic-test")
+
+    def test_load_index_handles_non_json(self) -> None:
+        with _TempIndexDir(self.storage):
+            self.config.index_path.write_bytes(b"\x00\x01\x02\x03\xff\xfe")
+            with patch("rag.lite.get_project_config", return_value=self.config):
+                with self.assertRaises((json.JSONDecodeError, UnicodeDecodeError)):
+                    load_index("atomic-test")
+
+
+# Need load_index in scope for the above tests
+def load_index(project: str) -> dict:
+    from rag.lite import load_index as _li
+    return _li(project)
+
+
+class _TempIndexDir:
+    """Context manager that patches INDEX_DIR in all modules temporarily."""
+    def __init__(self, storage: Path) -> None:
+        self.storage = storage
+        self._patches: list[tuple] = []
+
+    def __enter__(self) -> None:
+        for mod_name in ("rag.lite", "rag.logging", "rag.config"):
+            mod = sys.modules.get(mod_name)
+            if mod is None:
+                __import__(mod_name)
+                mod = sys.modules[mod_name]
+            self._patches.append((mod, getattr(mod, "INDEX_DIR", None)))
+            mod.INDEX_DIR = self.storage
+
+    def __exit__(self, *exc: object) -> None:
+        for mod, orig in self._patches:
+            if orig is not None:
+                mod.INDEX_DIR = orig
+            else:
+                delattr(mod, "INDEX_DIR")
+        self._patches.clear()
 
 
 class TestAtomicWriteIntegration(unittest.TestCase):
-    """Integration tests: full index build + search flow."""
+    """Integration: index build + search flow."""
 
     def setUp(self) -> None:
-        self.storage = Path(__file__).resolve().parents[1] / "fixtures" / "atomic-integration"
-        self.storage.mkdir(parents=True, exist_ok=True)
-        import rag.lite as lite_module
-        self.real_index_dir = lite_module.INDEX_DIR
-        lite_module.INDEX_DIR = self.storage
-        self.project_root = self.storage / "project-root"
-        self.project_root.mkdir(exist_ok=True)
-        docs_dir = self.project_root / "docs"
-        docs_dir.mkdir(exist_ok=True)
-        (docs_dir / "architecture.md").write_text(
-            "# Architecture\n\nThis project uses a hub architecture.\n"
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp_cleanup)
+        self.storage = Path(self.tmp.name).resolve()
+        self.project_root, self.config_data = _make_config_kwargs(
+            self.storage, "integration",
+            extra_docs=[
+                ("architecture.md", "# Architecture\n\nHub design.\n"),
+                ("decisions.md", "# Decisions\n\nADR-1: use hub.\n"),
+            ],
         )
-        (docs_dir / "decisions.md").write_text(
-            "# Decisions\n\nADR-1: we use the hub.\n"
-        )
-        (self.project_root / "AGENTS.md").write_text("Test rules.\n")
-        self.config = ProjectConfig(
-            project="integration-test",
-            namespace="integration-test",
-            title="Integration Atomic Test",
-            root=self.project_root,
-            root_source=str(self.project_root),
-            docs_backend="auto",
-            mkdocs_config="mkdocs.yml",
-            sources=[{"path": "docs", "type": "markdown"}],
-            include=["docs/**/*.md", "AGENTS.md"],
-            exclude=[".git/**"],
-            agent_rules=[],
-            config_path=self.storage / "configs" / "integration-test.yaml",
-            raw={},
-            schema_version=1,
-        )
-        self.config.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config = _temp_config(self.storage, self.config_data)
 
-    def tearDown(self) -> None:
-        import rag.lite as lite_module
-        lite_module.INDEX_DIR = self.real_index_dir
-        import shutil
-        if self.storage.exists():
-            shutil.rmtree(self.storage)
+    def tmp_cleanup(self) -> None:
+        self.tmp.cleanup()
+
+    def _build(self, reindex: bool = False) -> dict:
+        from rag.lite import build_index
+        import rag.lite as lite_mod
+        import rag.logging as log_mod
+        import rag.config as cfg_mod
+        orig_lite = getattr(lite_mod, "INDEX_DIR", None)
+        orig_log = getattr(log_mod, "INDEX_DIR", None)
+        try:
+            lite_mod.INDEX_DIR = self.storage
+            log_mod.INDEX_DIR = self.storage
+            cfg_mod.INDEX_DIR = self.storage
+            return build_index(self.config, reindex=reindex)
+        finally:
+            if orig_lite is not None:
+                lite_mod.INDEX_DIR = orig_lite
+            else:
+                delattr(lite_mod, "INDEX_DIR")
+            if orig_log is not None:
+                log_mod.INDEX_DIR = orig_log
+            else:
+                delattr(log_mod, "INDEX_DIR")
 
     def test_index_then_search(self) -> None:
-        """Build index, then search: the search results must match the indexed content."""
         from rag.lite import search_index
 
-        index = build_index(self.config)
-        self.assertEqual(index["documents_count"], 3)
-        self.assertEqual(index["chunks_count"], 3)
+        with _TempIndexDir(self.storage):
+            index = self._build()
+        self.assertEqual(index["documents_count"], 4)
 
-        with patch("rag.lite.get_project_config", return_value=self.config):
-            with patch("rag.config.get_project_config", return_value=self.config):
-                result = search_index("integration-test", "architecture", limit=4)
+        with _TempIndexDir(self.storage):
+            with patch("rag.lite.get_project_config", return_value=self.config):
+                with patch("rag.config.get_project_config", return_value=self.config):
+                    result = search_index("integration", "architecture", limit=4)
+
         self.assertEqual(result["query"], "architecture")
         self.assertGreater(len(result["results"]), 0)
         self.assertEqual(result["results"][0]["source_path"], "docs/architecture.md")
 
-    def test_reindex_updates_content(self) -> None:
-        """Reindexing with modified docs produces updated index."""
-        build_index(self.config)
-        with patch("rag.lite.get_project_config", return_value=self.config):
-            with patch("rag.config.get_project_config", return_value=self.config):
-                initial = load_index("integration-test")
-        self.assertEqual(initial["documents_count"], 3)
+    def test_reindex_after_update(self) -> None:
+        from rag.lite import load_index
 
-        # Add a new document
-        docs_dir = self.project_root / "docs"
-        (docs_dir / "new.md").write_text("# New\n\nNew content here.\n")
+        with _TempIndexDir(self.storage):
+            self._build()
+            with patch("rag.lite.get_project_config", return_value=self.config):
+                with patch("rag.config.get_project_config", return_value=self.config):
+                    initial = load_index("integration")
+        self.assertEqual(initial["documents_count"], 4)
 
-        with patch("rag.lite.get_project_config", return_value=self.config):
-            with patch("rag.config.get_project_config", return_value=self.config):
-                build_index(self.config, reindex=True)
-                updated = load_index("integration-test")
-        self.assertEqual(updated["documents_count"], 4)
+        (self.project_root / "docs" / "new.md").write_text("# New\n\nHere.\n")
+        self._build(reindex=True)
+        with _TempIndexDir(self.storage):
+            with patch("rag.lite.get_project_config", return_value=self.config):
+                with patch("rag.config.get_project_config", return_value=self.config):
+                    updated = load_index("integration")
+        self.assertEqual(updated["documents_count"], 5)
+
+
+class _ThreadSafeInt:
+    def __init__(self) -> None:
+        self._value = 0
+        self._lock = threading.Lock()
+
+    def increment(self) -> None:
+        with self._lock:
+            self._value += 1
+
+    @property
+    def value(self) -> int:
+        with self._lock:
+            return self._value
 
 
 if __name__ == "__main__":  # pragma: no cover

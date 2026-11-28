@@ -190,7 +190,7 @@ def chunk_document(source_path: str, text: str) -> list[dict[str, Any]]:
 def build_index(config: ProjectConfig, reindex: bool = False) -> dict[str, Any]:
     start_time = time.time()
     log_index_started(config.project, reindex=reindex)
-    
+
     try:
         secret_report = check_project_secrets(config)
         blocked_files = [str(f["source_path"]) for f in secret_report.get("blocked", [])]
@@ -198,8 +198,9 @@ def build_index(config: ProjectConfig, reindex: bool = False) -> dict[str, Any]:
         if secret_report["blocked_count"]:
             log_secret_scan_blocked(config.project, secret_report["blocked_count"], blocked_files)
 
-        if reindex and config.index_path.exists():
-            config.index_path.unlink()
+        # Preserve existing index: do not delete it before publication.
+        # os.replace() atomically swaps the temp file into place, so readers
+        # always see either the old or the new complete index — never partial.
 
         root = config.root.resolve()
         source_plan = build_source_plan(config)
@@ -270,21 +271,18 @@ def build_index(config: ProjectConfig, reindex: bool = False) -> dict[str, Any]:
 
         INDEX_DIR.mkdir(parents=True, exist_ok=True)
 
-        # Atomic index publication: unique temp file on the same filesystem,
-        # fsync, and atomic replace so readers never see intermediate JSON.
-        # A backup of the existing index is restored on I/O failure.
+        # Atomic index publication via unique temp file on the same filesystem,
+        # fsync, and os.replace(). The previous index file is left untouched
+        # until the atomic swap completes, ensuring readers never see partial
+        # JSON regardless of reindex=True or reindex=False.
         index_content = json.dumps(index, ensure_ascii=False, indent=2) + "\n"
-        previous_index: Path | None = None
-        if not reindex and config.index_path.exists():
-            previous_index = config.index_path.with_suffix(config.index_path.suffix + ".bak")
-            try:
-                previous_index.write_bytes(config.index_path.read_bytes())
-            except OSError:
-                previous_index = None
+        handle: int | None = None
+        temp_name: str | None = None
         try:
             handle, temp_name = tempfile.mkstemp(prefix=".index_", dir=str(INDEX_DIR))
             try:
                 with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                    handle = None  # ownership transferred to fdopen
                     stream.write(index_content)
                     stream.flush()
                     os.fsync(stream.fileno())
@@ -294,18 +292,22 @@ def build_index(config: ProjectConfig, reindex: bool = False) -> dict[str, Any]:
                     Path(temp_name).unlink(missing_ok=True)
                 except OSError:
                     pass
-                if previous_index is not None and previous_index.exists():
-                    try:
-                        config.index_path.write_bytes(previous_index.read_bytes())
-                    except OSError:
-                        pass
                 raise
-        finally:
-            if previous_index is not None and previous_index.exists():
+        except BaseException:
+            # If mkstemp itself fails, ensure we close the leaked fd.
+            if handle is not None:
                 try:
-                    previous_index.unlink()
+                    os.close(handle)
                 except OSError:
                     pass
+            raise
+        finally:
+            # If fdopen succeeded but outer except triggered, fd is owned
+            # by fdopen which is not yet closed. The inner except handles
+            # cleanup via the temp file removal. If fdopen never ran,
+            # handle is still -1/unowned and fdopen handles cleanup in
+            # its own __exit__ if reached.
+            pass
 
         duration = time.time() - start_time
         log_index_complete(config.project, len(documents), len(chunks), duration)
