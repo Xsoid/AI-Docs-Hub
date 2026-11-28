@@ -3,7 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -267,8 +269,44 @@ def build_index(config: ProjectConfig, reindex: bool = False) -> dict[str, Any]:
         }
 
         INDEX_DIR.mkdir(parents=True, exist_ok=True)
-        config.index_path.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
-        
+
+        # Atomic index publication: unique temp file on the same filesystem,
+        # fsync, and atomic replace so readers never see intermediate JSON.
+        # A backup of the existing index is restored on I/O failure.
+        index_content = json.dumps(index, ensure_ascii=False, indent=2) + "\n"
+        previous_index: Path | None = None
+        if not reindex and config.index_path.exists():
+            previous_index = config.index_path.with_suffix(config.index_path.suffix + ".bak")
+            try:
+                previous_index.write_bytes(config.index_path.read_bytes())
+            except OSError:
+                previous_index = None
+        try:
+            handle, temp_name = tempfile.mkstemp(prefix=".index_", dir=str(INDEX_DIR))
+            try:
+                with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                    stream.write(index_content)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temp_name, config.index_path)
+            except BaseException:
+                try:
+                    Path(temp_name).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if previous_index is not None and previous_index.exists():
+                    try:
+                        config.index_path.write_bytes(previous_index.read_bytes())
+                    except OSError:
+                        pass
+                raise
+        finally:
+            if previous_index is not None and previous_index.exists():
+                try:
+                    previous_index.unlink()
+                except OSError:
+                    pass
+
         duration = time.time() - start_time
         log_index_complete(config.project, len(documents), len(chunks), duration)
         return index
