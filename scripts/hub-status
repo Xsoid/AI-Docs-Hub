@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT))
 from rag.config import STORAGE_DIR, is_unbound_example_config, load_project_configs, validate_project_config  # noqa: E402
 from rag.docs_quality import documentation_readiness  # noqa: E402
 from rag.health import run_healthcheck  # noqa: E402
+from rag.lite import index_integrity, read_index  # noqa: E402
 from rag.sources import build_source_plan  # noqa: E402
 from rag.skill_intelligence import get_stored_skill_intelligence_status  # noqa: E402
 from rag.project_lifecycle import lifecycle_status  # noqa: E402
@@ -485,34 +486,22 @@ def rag_project_statuses() -> tuple[list[dict[str, Any]], list[dict[str, str]], 
             )
             continue
 
-        if not config.index_path.exists():
-            message = "index is missing"
-            warnings.append({"project": config.project, "message": message})
+        try:
+            index = read_index(config)
+        except (OSError, ValueError) as exc:
+            missing = isinstance(exc, FileNotFoundError)
+            message = "index is missing" if missing else str(exc)
+            bucket = warnings if missing else errors
+            bucket.append({"project": config.project, "message": message})
+            command = "index" if missing else "reindex"
             projects.append(
                 {
                     "project": config.project,
-                    "status": "missing",
+                    "status": "missing" if missing else "error",
                     "indexed": False,
                     "message": message,
                     "index_path": rel_to_root(config.index_path),
-                    "next_step": f"make index PROJECT={config.project}",
-                    **source_summary,
-                }
-            )
-            continue
-
-        index, error = read_json_file(config.index_path)
-        if error or index is None:
-            message = error or "index could not be read"
-            errors.append({"project": config.project, "message": message})
-            projects.append(
-                {
-                    "project": config.project,
-                    "status": "error",
-                    "indexed": False,
-                    "message": message,
-                    "index_path": rel_to_root(config.index_path),
-                    "next_step": f"make reindex PROJECT={config.project}",
+                    "next_step": f"make {command} PROJECT={config.project}",
                     **source_summary,
                 }
             )
@@ -524,9 +513,12 @@ def rag_project_statuses() -> tuple[list[dict[str, Any]], list[dict[str, str]], 
         stale = bool(indexed_at and newest_source_dt and newest_source_dt.timestamp() > indexed_at.timestamp() + 1)
         security = index.get("security", {}) if isinstance(index.get("security"), dict) else {}
         secret_scan = security.get("secret_scan", {}) if isinstance(security.get("secret_scan"), dict) else {}
-        secret_blocked_count = int(secret_scan.get("blocked_count", 0) or 0)
+        secret_blocked_count = secret_scan.get("blocked_count", 0)
         secret_blocked = secret_scan.get("blocked", []) if isinstance(secret_scan.get("blocked"), list) else []
+        integrity = index_integrity(index)
         status = "stale" if stale else "security_skipped" if secret_blocked_count else "indexed"
+        if integrity == "legacy_unverified":
+            warnings.append({"project": config.project, "message": "legacy index has no chunk checksums"})
         if stale:
             warnings.append({"project": config.project, "message": "index is older than source documentation"})
         if secret_blocked_count:
@@ -546,15 +538,16 @@ def rag_project_statuses() -> tuple[list[dict[str, Any]], list[dict[str, str]], 
                 "backend": index.get("backend", "unknown"),
                 "namespace": index.get("namespace", config.namespace),
                 "docs_backend": index.get("docs_backend", config.docs_backend),
-                "documents_count": int(index.get("documents_count", 0)),
-                "chunks_count": int(index.get("chunks_count", 0)),
+                "documents_count": index["documents_count"],
+                "chunks_count": index["chunks_count"],
+                "integrity": integrity,
                 "secret_blocked_count": secret_blocked_count,
                 "secret_blocked": secret_blocked,
                 "indexed_at": index.get("indexed_at"),
                 "index_path": rel_to_root(config.index_path),
                 "next_step": (
                     f"make reindex PROJECT={config.project}"
-                    if stale
+                    if stale or integrity == "legacy_unverified"
                     else "review skipped secret-looking files before full indexing"
                     if secret_blocked_count
                     else ""

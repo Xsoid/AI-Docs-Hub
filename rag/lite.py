@@ -23,6 +23,7 @@ from .sources import build_source_plan
 MAX_FILE_BYTES = 1_000_000
 MAX_READ_DOC_BYTES = 250_000
 INDEX_LOCK_TIMEOUT = 60.0
+INDEX_SCHEMA_VERSION = 2
 CHUNK_CHARS = 3200
 CHUNK_OVERLAP = 300
 TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9_]+")
@@ -205,8 +206,7 @@ def _chunk_id(namespace: str, path: str, position: int, digest: str) -> str:
 def _withdraw_index_with_blocked_source(config: ProjectConfig, source: str) -> None:
     path = config.index_path
     try:
-        index = json.loads(path.read_text(encoding="utf-8"))
-        indexed_sources = _validated_index_documents(config, index)
+        _, indexed_sources = _read_validated_index(config)
     except FileNotFoundError:
         return
     except ValueError:
@@ -320,6 +320,7 @@ def _build_index(config: ProjectConfig, reindex: bool) -> dict[str, Any]:
                         "updated_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
                         "content_hash": digest,
                         "text": chunk["text"],
+                        "chunk_checksum": _chunk_checksum(chunk),
                         "truncated_source": truncated,
                     }
                 )
@@ -340,7 +341,7 @@ def _build_index(config: ProjectConfig, reindex: bool) -> dict[str, Any]:
             log_secret_scan_blocked(config.project, len(blocked_files), blocked_files)
 
         index = {
-            "schema_version": 1,
+            "schema_version": INDEX_SCHEMA_VERSION,
             "backend": "lite-json-bm25",
             "project": config.project,
             "namespace": config.namespace,
@@ -410,16 +411,38 @@ def _build_index(config: ProjectConfig, reindex: bool) -> dict[str, Any]:
         raise
 
 
-def load_index(project: str) -> dict[str, Any]:
-    config = get_project_config(project)
-    if not config.index_path.exists():
-        raise FileNotFoundError(f"Index not found for project '{project}'. Run: make index PROJECT={project}")
+def _chunk_checksum(chunk: dict[str, Any]) -> str:
+    fields = [chunk[key] for key in ("heading", "section", "text")]
+    return content_hash(json.dumps(fields, ensure_ascii=True, separators=(",", ":")))
+
+
+def _read_validated_index(config: ProjectConfig) -> tuple[dict[str, Any], dict[str, str]]:
+    path = config.index_path
     try:
-        index = json.loads(config.index_path.read_text(encoding="utf-8"))
+        index = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise FileNotFoundError(
+            f"Index not found for project '{config.project}'. Run: make index PROJECT={config.project}"
+        ) from None
+    except UnicodeDecodeError:
+        raise ValueError(f"Invalid UTF-8 in project index; run: make reindex PROJECT={config.project}") from None
     except ValueError:
         raise ValueError(f"Invalid project index; run: make reindex PROJECT={config.project}") from None
-    _validated_index_documents(config, index)
+    return index, _validated_index_documents(config, index)
+
+
+def read_index(config: ProjectConfig) -> dict[str, Any]:
+    """The common on-disk read path, without checking freshness against source files."""
+    index, _ = _read_validated_index(config)
     return index
+
+
+def load_index(project: str) -> dict[str, Any]:
+    return read_index(get_project_config(project))
+
+
+def index_integrity(index: dict[str, Any]) -> str:
+    return "verified" if index["schema_version"] == INDEX_SCHEMA_VERSION else "legacy_unverified"
 
 
 def _index_matches_binding(config: ProjectConfig, index: Any) -> bool:
@@ -432,10 +455,24 @@ def _validated_index_documents(config: ProjectConfig, index: Any) -> dict[str, s
     if not _index_matches_binding(config, index):
         raise ValueError("Index does not match the current project binding; rebuild it")
     invalid = f"Invalid project index; run: make reindex PROJECT={config.project}"
+    version = index.get("schema_version")
+    if type(version) is not int or version not in (1, INDEX_SCHEMA_VERSION):
+        raise ValueError(invalid)
     documents, chunks = index.get("documents"), index.get("chunks")
     if not isinstance(documents, list) or not isinstance(chunks, list):
         raise ValueError(invalid)
-    if index.get("documents_count") != len(documents) or index.get("chunks_count") != len(chunks):
+    for count, values in (("documents_count", documents), ("chunks_count", chunks)):
+        if type(index.get(count)) is not int or index[count] != len(values):
+            raise ValueError(invalid)
+    security = index.get("security", {})
+    if not isinstance(security, dict):
+        raise ValueError(invalid)
+    report = security.get("secret_scan", {})
+    if not isinstance(report, dict):
+        raise ValueError(invalid)
+    blocks = report.get("blocked", [])
+    block_count = report.get("blocked_count", 0)
+    if not isinstance(blocks, list) or type(block_count) is not int or block_count != len(blocks):
         raise ValueError(invalid)
     indexed: dict[str, str] = {}
     owners: dict[str, tuple[str, str]] = {}
@@ -468,6 +505,8 @@ def _validated_index_documents(config: ProjectConfig, index: Any) -> dict[str, s
             raise ValueError(invalid)
         if not all(isinstance(chunk.get(key), str) for key in ("heading", "section", "text")):
             raise ValueError(invalid)
+        if version == INDEX_SCHEMA_VERSION and chunk.get("chunk_checksum") != _chunk_checksum(chunk):
+            raise ValueError(invalid)
     if owners:
         raise ValueError(invalid)
     return indexed
@@ -477,12 +516,7 @@ def search_index(project: str, query: str, limit: int = 8, path_filter: str | No
     return _search_loaded_index(project, load_index(project), query, limit, path_filter, min_confidence)
 
 
-def _checked_index_status(config: ProjectConfig, index: Any) -> str:
-    try:
-        indexed = _validated_index_documents(config, index)
-    except ValueError:
-        return "invalid"
-
+def _checked_index_status(config: ProjectConfig, indexed: dict[str, str]) -> str:
     root = config.root.resolve()
     files = {path.relative_to(root).as_posix(): path for path in collect_project_files(config)}
     if indexed.keys() != files.keys():
@@ -498,12 +532,12 @@ def lookup_current_docs(config: ProjectConfig, query: str, limit: int = 4) -> di
     """Only return snippets when the selected index matches all allowed source files."""
     output: dict[str, Any] = {"project": config.project, "namespace": config.namespace, "results": []}
     try:
-        index = json.loads(config.index_path.read_text(encoding="utf-8"))
+        index, indexed = _read_validated_index(config)
     except FileNotFoundError:
         return {**output, "status": "missing"}
-    except (ValueError, UnicodeError):
+    except (OSError, ValueError):
         return {**output, "status": "invalid"}
-    status = _checked_index_status(config, index)
+    status = _checked_index_status(config, indexed)
     if status != "fresh":
         return {**output, "status": status}
     response = _search_loaded_index(config.project, index, query, limit=limit)
@@ -516,7 +550,7 @@ def lookup_current_docs(config: ProjectConfig, query: str, limit: int = 4) -> di
         }
         for hit in response["results"]
     ]
-    return {**output, "status": status, "indexed_at": index.get("indexed_at")}
+    return {**output, "status": status, "indexed_at": index.get("indexed_at"), "integrity": index_integrity(index)}
 
 
 def _search_loaded_index(

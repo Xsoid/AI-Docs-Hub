@@ -9,6 +9,7 @@ from typing import Any
 
 from .config import HUB_ROOT, ProjectConfig, get_project_config
 from .docs_quality import documentation_readiness
+from .lite import index_integrity, read_index
 from .project_lifecycle import quality_profile
 from .security import is_excluded, safe_resolve, scan_text_for_secrets
 from .skill_intelligence import get_skill_inventory
@@ -116,23 +117,22 @@ def _documentation_status(config: ProjectConfig) -> dict[str, Any]:
             "recommendation_count": len(readiness.get("recommendations", [])),
         },
     }
-    index_path = config.index_path
-    if not index_path.is_file():
-        return {**base, "status": "missing", "recommendation": "index_project"}
     try:
-        index = json.loads(index_path.read_text(encoding="utf-8"))
+        index = read_index(config)
+    except FileNotFoundError:
+        return {**base, "status": "missing", "recommendation": "index_project"}
     except (OSError, ValueError):
         return {**base, "status": "invalid", "recommendation": "index_project"}
-    if index.get("project") != config.project or index.get("namespace") != config.namespace:
-        return {**base, "status": "invalid", "recommendation": "index_project"}
+    integrity = index_integrity(index)
     return {
         **base,
         "index_exists": True,
         "indexed_at": index.get("indexed_at"),
-        "documents_count": int(index.get("documents_count", 0) or 0),
-        "chunks_count": int(index.get("chunks_count", 0) or 0),
+        "documents_count": index["documents_count"],
+        "chunks_count": index["chunks_count"],
         "status": "ready",
-        "recommendation": None,
+        "integrity": integrity,
+        "recommendation": "index_project" if integrity == "legacy_unverified" else None,
     }
 
 

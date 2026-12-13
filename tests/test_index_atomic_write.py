@@ -13,7 +13,8 @@ from unittest.mock import patch
 
 from mcp.server import McpServer
 from rag.config import HUB_ROOT, ProjectConfig
-from rag.lite import build_index, check_project_secrets, load_index, read_project_doc, search_index
+from rag.project_context import _documentation_status
+from rag.lite import build_index, check_project_secrets, load_index, lookup_current_docs, read_project_doc, search_index
 
 
 class IndexPublicationTest(unittest.TestCase):
@@ -259,18 +260,94 @@ class IndexPublicationTest(unittest.TestCase):
         self.assertEqual(self.index.read_bytes(), original)
         self.assert_search_hit("originalmarker")
 
-    def test_status_and_generated_page_handle_non_utf8_index(self):
-        build_index(self.config)
-        self.index.write_bytes(bytes([255, 254, 1]))
+    def index_status_views(self):
         status = runpy.run_path(str(HUB_ROOT / "scripts/hub-status"))
         diagnostics = status["rag_project_statuses"]
         with patch.dict(diagnostics.__globals__, {"real_project_configs": lambda: [self.config]}):
-            projects, _, errors = diagnostics()
-        self.assertEqual(projects[0]["status"], "error")
-        self.assertIn("reindex", projects[0]["next_step"])
-        self.assertIn("UTF-8", errors[0]["message"])
+            projects, warnings, errors = diagnostics()
         pages = runpy.run_path(str(HUB_ROOT / "scripts/generate-project-pages"))
-        self.assertIsNone(pages["load_index_summary"](self.index))
+        return projects[0], warnings, errors, _documentation_status(self.config), pages["render_project_page"](self.config)
+
+    def test_status_and_generated_page_handle_non_utf8_index(self):
+        build_index(self.config)
+        self.index.write_bytes(bytes([255, 254, 1]))
+        status, _, errors, context, page = self.index_status_views()
+        self.assertEqual(status["status"], "error")
+        self.assertIn("UTF-8", errors[0]["message"])
+        self.assertIn("reindex", status["next_step"])
+        self.assertEqual(context["status"], "invalid")
+        self.assertIn("index invalid", page)
+
+    def test_changed_chunk_bit_is_rejected_by_all_index_readers(self):
+        original = build_index(self.config)
+        before = self.index.read_bytes()
+        marker = b"originalmarker"
+        self.assertEqual(before.count(marker), 1)
+        damaged = bytearray(before)
+        damaged[before.index(marker) + 2] ^= 1
+        self.assertEqual(sum((a ^ b).bit_count() for a, b in zip(before, damaged)), 1)
+        self.assertEqual(json.loads(damaged)["documents"], original["documents"])
+        self.index.write_bytes(damaged)
+        with patch("rag.lite._read_text", side_effect=AssertionError("unexpected source read")):
+            with self.assertRaisesRegex(ValueError, "make reindex"):
+                search_index(self.project, "handbook")
+            found = lookup_current_docs(self.config, "handbook")
+            self.assertEqual((found["status"], found["results"]), ("invalid", []))
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "search_docs", "arguments": {"query": "handbook"}}}
+        reply = McpServer(active_project=self.project).handle_request(request)
+        self.assertTrue(reply["result"]["isError"])
+        self.assertNotIn("orhginalmarker", json.dumps(reply))
+        self.assert_invalid_index_views()
+        build_index(self.config, reindex=True)
+        self.assert_search_hit("originalmarker")
+
+    def assert_invalid_index_views(self):
+        status, _, errors, context, page = self.index_status_views()
+        self.assertEqual((status["status"], status["indexed"]), ("error", False))
+        self.assertIn("reindex", status["next_step"])
+        self.assertTrue(errors)
+        self.assertEqual((context["status"], context["recommendation"]), ("invalid", "index_project"))
+        self.assertIn("index invalid", page)
+        self.assertIn("make reindex", page)
+
+    def test_diagnostics_and_search_agree_on_malformed_structure(self):
+        index = build_index(self.config)
+        for label in ("null_counts", "wrong_source", "root_array", "no_checksum", "bad_scan_count"):
+            with self.subTest(label=label):
+                malformed = json.loads(json.dumps(index))
+                if label == "null_counts":
+                    malformed["chunks_count"] = None
+                elif label == "wrong_source":
+                    malformed["chunks"][0]["source_path"] = "docs/other.md"
+                elif label == "root_array":
+                    malformed = []
+                elif label == "no_checksum":
+                    del malformed["chunks"][0]["chunk_checksum"]
+                else:
+                    malformed["security"]["secret_scan"]["blocked_count"] = None
+                self.index.write_text(json.dumps(malformed))
+                with self.assertRaises(ValueError):
+                    search_index(self.project, "originalmarker")
+                self.assert_invalid_index_views()
+
+    def test_legacy_index_is_readable_and_rebuild_enables_checksums(self):
+        index = build_index(self.config)
+        index["schema_version"] = 1
+        for chunk in index["chunks"]:
+            del chunk["chunk_checksum"]
+        self.index.write_text(json.dumps(index))
+        self.assert_search_hit("originalmarker")
+        self.assertEqual(lookup_current_docs(self.config, "originalmarker")["integrity"], "legacy_unverified")
+        status, warnings, errors, context, page = self.index_status_views()
+        self.assertEqual(status["integrity"], "legacy_unverified")
+        self.assertEqual(context["integrity"], "legacy_unverified")
+        self.assertEqual(context["recommendation"], "index_project")
+        self.assertTrue(warnings)
+        self.assertFalse(errors)
+        self.assertIn("no chunk checksums", page)
+        self.assertEqual(build_index(self.config, reindex=True)["schema_version"], 2)
+        self.assertEqual(lookup_current_docs(self.config, "originalmarker")["integrity"], "verified")
 
     def test_index_for_previous_checkout_cannot_be_searched(self):
         build_index(self.config)
