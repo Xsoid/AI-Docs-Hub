@@ -8,12 +8,13 @@ import threading
 import unittest
 from contextlib import ExitStack
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
 from mcp.server import McpServer
 from rag.config import HUB_ROOT, ProjectConfig
-from rag.project_context import _documentation_status
+from rag.decision_engine import DecisionEngine
 from rag.lite import build_index, check_project_secrets, load_index, lookup_current_docs, read_project_doc, search_index
 
 
@@ -36,7 +37,10 @@ class IndexPublicationTest(unittest.TestCase):
         stack.enter_context(patch.dict(os.environ, {"MCP_AUDIT_DIR": str(base / "audit")}))
         for target in ("rag.config.INDEX_DIR", "rag.lite.INDEX_DIR", "rag.logging.INDEX_DIR"):
             stack.enter_context(patch(target, self.storage))
-        stack.enter_context(patch("rag.lite.get_project_config", return_value=self.config))
+        for target in ("rag.lite.get_project_config", "mcp.server.get_project_config", "rag.context_freshness.get_project_config"):
+            stack.enter_context(patch(target, return_value=self.config))
+        stack.enter_context(patch("rag.context_freshness.SNAPSHOT_DIR", base / "snapshots"))
+        stack.enter_context(patch("rag.decision_engine.DecisionEngine", partial(DecisionEngine, storage_dir=base / "decision-engine")))
         self.index = self.config.index_path
         self.project = self.config.project
 
@@ -266,7 +270,74 @@ class IndexPublicationTest(unittest.TestCase):
         with patch.dict(diagnostics.__globals__, {"real_project_configs": lambda: [self.config]}):
             projects, warnings, errors = diagnostics()
         pages = runpy.run_path(str(HUB_ROOT / "scripts/generate-project-pages"))
-        return projects[0], warnings, errors, _documentation_status(self.config), pages["render_project_page"](self.config)
+        context = self.mcp_call("get_project_context")["documentation"]
+        return projects[0], warnings, errors, context, pages["render_project_page"](self.config)
+
+    def mcp_call(self, tool, **arguments):
+        reply = McpServer(active_project=self.project).handle_request(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": tool, "arguments": arguments}}
+        )
+        result = reply["result"]
+        self.assertFalse(result["isError"], result["structuredContent"])
+        return result["structuredContent"]
+
+    def test_mcp_context_reports_corrupt_index_as_unavailable(self):
+        build_index(self.config)
+        original = self.index.read_bytes()
+        baseline = self.mcp_call("capture_project_context")
+        self.assertEqual(baseline["components"]["docs_index"]["status"], "available")
+        marker = b"originalmarker"
+        self.assertEqual(original.count(marker), 1)
+        damaged = bytearray(original)
+        damaged[original.index(marker) + 2] ^= 1
+        for corrupted in (b"[]", b"null", damaged):
+            with self.subTest(corrupted=type(corrupted).__name__ if len(corrupted) > 4 else corrupted):
+                self.index.write_bytes(corrupted)
+                context = self.mcp_call("get_project_context")
+                self.assertEqual(context["documentation"]["status"], "invalid")
+                self.assertIn("index_project", context["recommended_next_tools"])
+                captured = self.mcp_call("capture_project_context")
+                docs = captured["components"]["docs_index"]
+                self.assertEqual((docs["status"], docs["fingerprint"]), ("unavailable", None))
+                checked = self.mcp_call("check_project_context", snapshot_id=baseline["snapshot_id"])
+                self.assertIn("docs_index", checked["unknown_components"])
+                self.assertNotIn("docs_index", checked["unchanged_components"])
+
+    def test_mcp_context_uses_one_index_across_atomic_replacement(self):
+        build_index(self.config)
+        old_bytes = self.index.read_bytes()
+        # Establish both real versions without changing project sources during
+        # the simulated read, so only the index can affect the fingerprint.
+        self.document.with_name("more.md").write_text("# More\n\nmoremarker\n")
+        build_index(self.config, reindex=True)
+        new_bytes = self.index.read_bytes()
+        new = self.mcp_call("get_project_context")
+        self.index.write_bytes(old_bytes)
+        old = self.mcp_call("get_project_context")
+        self.assertNotEqual(old["context_fingerprint"], new["context_fingerprint"])
+        self.assertEqual(old["documentation"]["documents_count"], 1)
+        self.assertEqual(new["documentation"]["documents_count"], 2)
+
+        candidate = self.index.with_name("next-index")
+        candidate.write_bytes(new_bytes)
+        original_read = Path.read_text
+        reads = []
+
+        def replace_after_read(path, *args, **kwargs):
+            result = original_read(path, *args, **kwargs)
+            if path == self.index:
+                reads.append(path)
+                if len(reads) == 1:
+                    os.replace(candidate, self.index)
+            return result
+
+        with patch.object(Path, "read_text", replace_after_read):
+            during = self.mcp_call("get_project_context")
+        self.assertEqual(reads, [self.index])
+        self.assertEqual(during["documentation"], old["documentation"])
+        self.assertEqual(during["context_fingerprint"], old["context_fingerprint"])
+        self.assertEqual(self.mcp_call("get_project_context")["context_fingerprint"], new["context_fingerprint"])
 
     def test_status_and_generated_page_handle_non_utf8_index(self):
         build_index(self.config)

@@ -8,7 +8,8 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from rag.config import ProjectConfig
+from rag.config import HUB_ROOT, ProjectConfig
+from rag.lite import build_index
 from rag.context_freshness import (
     capture_project_context,
     check_project_context,
@@ -34,7 +35,7 @@ def make_project(root: Path, project: str = "freshness-project") -> ProjectConfi
         include=["README.md"],
         exclude=[".git/**", "node_modules/**", "storage/**", "tmp/**"],
         agent_rules=["Use the project namespace."],
-        config_path=root / "project.yaml",
+        config_path=HUB_ROOT / "configs/projects/example.yaml",
         raw={"exclude": [".git/**", "node_modules/**", "storage/**", "tmp/**"]},
         schema_version=1,
     )
@@ -73,18 +74,16 @@ class ContextFreshnessTests(unittest.TestCase):
         with patch.dict("os.environ", {"CODEBASE_MEMORY_BIN": str(self.root / "missing-codebase-memory")}, clear=False), patch("rag.config.INDEX_DIR", self.index_dir), patch("rag.context_freshness.SNAPSHOT_DIR", self.snapshot_dir), patch("rag.context_freshness._codebase_identity", return_value={"status": "available", "fingerprint": "stable-codebase", "metadata": {}}):
             return check_project_context(self.config, snapshot_id)
 
+    def _index(self):
+        with patch("rag.config.INDEX_DIR", self.index_dir), patch("rag.lite.INDEX_DIR", self.index_dir), patch("rag.logging.INDEX_DIR", self.index_dir):
+            return build_index(self.config)
+
     def test_two_unchanged_identities_are_equal_and_snapshot_is_metadata_only(self) -> None:
-        (self.index_dir / f"{self.config.project}.json").write_text(json.dumps({
-            "schema_version": 1,
-            "backend": "lite-json-bm25",
-            "project": self.config.project,
-            "namespace": self.config.namespace,
-            "source_plan": {"include": ["README.md"]},
-            "documents": [],
-        }), encoding="utf-8")
+        self._index()
         first = self._identity()
         second = self._identity()
         self.assertEqual(first["fingerprint"], second["fingerprint"])
+        self.assertEqual(first["components"]["docs_index"]["status"], "available")
         snapshot = self._capture()
         raw = json.dumps(snapshot, ensure_ascii=False)
         self.assertNotIn("Initial instructions", raw)
@@ -115,25 +114,15 @@ class ContextFreshnessTests(unittest.TestCase):
         self.assertIn("skills", self._check(snapshot["snapshot_id"])["changed_components"])
 
     def test_docs_timestamp_does_not_stale_but_document_hash_does(self) -> None:
-        index = {
-            "schema_version": 1,
-            "backend": "lite-json-bm25",
-            "project": self.config.project,
-            "namespace": self.config.namespace,
-            "source_plan": {"include": ["README.md"]},
-            "indexed_at": "first",
-            "documents_count": 1,
-            "chunks_count": 1,
-            "documents": [{"source_path": "README.md", "content_hash": "same"}],
-        }
+        index = self._index()
         index_path = self.index_dir / f"{self.config.project}.json"
         index_path.write_text(json.dumps(index), encoding="utf-8")
         snapshot = self._capture()
         index["indexed_at"] = "second"
         index_path.write_text(json.dumps(index), encoding="utf-8")
         self.assertEqual(self._check(snapshot["snapshot_id"])["state"], "fresh")
-        index["documents"][0]["content_hash"] = "changed"
-        index_path.write_text(json.dumps(index), encoding="utf-8")
+        (self.root / "README.md").write_text("# Changed index source\n", encoding="utf-8")
+        self._index()
         self.assertIn("docs_index", self._check(snapshot["snapshot_id"])["changed_components"])
 
     def test_unavailable_codebase_is_degraded_not_crash(self) -> None:

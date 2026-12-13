@@ -27,6 +27,7 @@ from .project_lifecycle import (
     patch_fingerprint,
 )
 from .project_context import discover_project_instructions
+from .lite import index_integrity, read_index
 from .skill_intelligence import get_skill_inventory
 from .storage_retention import keep_newest
 
@@ -146,36 +147,34 @@ def _instructions_identity(config: ProjectConfig) -> dict[str, Any]:
 
 
 def _docs_index_identity(config: ProjectConfig) -> dict[str, Any]:
-    path = config.index_path
-    if not path.is_file():
-        return _component(status="unavailable", metadata={"index_exists": False})
     try:
-        index = json.loads(path.read_text(encoding="utf-8"))
-        if index.get("project") != config.project or index.get("namespace") != config.namespace:
-            return _component(status="unavailable", metadata={"index_exists": True, "reason": "identity_mismatch"})
-        documents = [
-            {"source_path": str(document.get("source_path", "")), "content_hash": str(document.get("content_hash", ""))}
-            for document in index.get("documents", [])
-            if isinstance(document, dict)
-        ]
-        payload = {
-            "backend": index.get("backend"),
-            "schema_version": index.get("schema_version"),
-            "source_plan": index.get("source_plan", {}),
-            "documents": sorted(documents, key=canonical_json),
-        }
-        return _component(
-            status="available",
-            payload=payload,
-            metadata={
-                "index_exists": True,
-                "indexed_at": index.get("indexed_at"),
-                "documents_count": int(index.get("documents_count", 0) or 0),
-                "chunks_count": int(index.get("chunks_count", 0) or 0),
-            },
-        )
-    except (OSError, ValueError, TypeError):
+        index = read_index(config)
+    except FileNotFoundError:
+        return _component(status="unavailable", metadata={"index_exists": False})
+    except (OSError, ValueError):
         return _component(status="unavailable", metadata={"index_exists": True, "reason": "invalid_index"})
+
+    documents = [
+        {"source_path": document["source_path"], "content_hash": document["content_hash"]}
+        for document in index["documents"]
+    ]
+    payload = {
+        "backend": index.get("backend"),
+        "schema_version": index["schema_version"],
+        "source_plan": index.get("source_plan", {}),
+        "documents": sorted(documents, key=canonical_json),
+    }
+    return _component(
+        status="available",
+        payload=payload,
+        metadata={
+            "index_exists": True,
+            "indexed_at": index.get("indexed_at"),
+            "documents_count": index["documents_count"],
+            "chunks_count": index["chunks_count"],
+            "integrity": index_integrity(index),
+        },
+    )
 
 
 def _skills_identity(config: ProjectConfig) -> dict[str, Any]:

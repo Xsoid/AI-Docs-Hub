@@ -9,7 +9,6 @@ from typing import Any
 
 from .config import HUB_ROOT, ProjectConfig, get_project_config
 from .docs_quality import documentation_readiness
-from .lite import index_integrity, read_index
 from .project_lifecycle import quality_profile
 from .security import is_excluded, safe_resolve, scan_text_for_secrets
 from .skill_intelligence import get_skill_inventory
@@ -103,7 +102,7 @@ def discover_project_instructions(config: ProjectConfig) -> dict[str, Any]:
     }
 
 
-def _documentation_status(config: ProjectConfig) -> dict[str, Any]:
+def _documentation_status(config: ProjectConfig, docs_index: dict[str, Any]) -> dict[str, Any]:
     readiness = documentation_readiness(config)
     base = {
         "index_exists": False,
@@ -117,22 +116,15 @@ def _documentation_status(config: ProjectConfig) -> dict[str, Any]:
             "recommendation_count": len(readiness.get("recommendations", [])),
         },
     }
-    try:
-        index = read_index(config)
-    except FileNotFoundError:
-        return {**base, "status": "missing", "recommendation": "index_project"}
-    except (OSError, ValueError):
-        return {**base, "status": "invalid", "recommendation": "index_project"}
-    integrity = index_integrity(index)
+    metadata = docs_index["metadata"]
+    if docs_index["status"] != "available":
+        status = "invalid" if metadata.get("index_exists") else "missing"
+        return {**base, "status": status, "recommendation": "index_project"}
     return {
         **base,
-        "index_exists": True,
-        "indexed_at": index.get("indexed_at"),
-        "documents_count": index["documents_count"],
-        "chunks_count": index["chunks_count"],
+        **metadata,
         "status": "ready",
-        "integrity": integrity,
-        "recommendation": "index_project" if integrity == "legacy_unverified" else None,
+        "recommendation": "index_project" if metadata["integrity"] == "legacy_unverified" else None,
     }
 
 
@@ -174,10 +166,10 @@ def build_project_context(config: ProjectConfig) -> dict[str, Any]:
     from .decision_engine import DecisionEngine
 
     instructions = discover_project_instructions(config)
-    documentation = _documentation_status(config)
     codebase = _codebase_status()
     skills, skills_truncated = _skill_catalog(config)
     identity = current_context_identity(config)
+    documentation = _documentation_status(config, identity["components"]["docs_index"])
     if config.root.exists() and config.root.is_dir():
         quality = quality_profile(config, persist=False)
         quality_status = {
