@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from .config import HUB_ROOT, STORAGE_DIR, ProjectConfig, get_project_config, is_unbound_example_config
+from .config import HUB_ROOT, STORAGE_DIR, ProjectConfig, get_project_config, is_unbound_example_config, project_storage_path
 from .security import is_excluded, normalize_rel, safe_resolve, scan_text_for_secrets
 from .storage_retention import keep_newest
 
@@ -43,7 +43,7 @@ def utc_now() -> str:
 
 
 def _storage_dir(project: str) -> Path:
-    return LIFECYCLE_STORAGE_DIR / project
+    return project_storage_path(LIFECYCLE_STORAGE_DIR, project)
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -553,9 +553,26 @@ def record_review(config: str | ProjectConfig, *, kind: str, scope: str, base: s
     return record
 
 
+def _matching_gate_record(
+    record: dict[str, Any] | None, config: ProjectConfig, scope: str, base: str | None, fingerprint: str,
+) -> bool:
+    expected = {
+        "schema_version": SCHEMA_VERSION, "project": config.project, "namespace": config.namespace,
+        "scope": scope, "base": base, "fingerprint": fingerprint,
+    }
+    return record is not None and all(record.get(key) == value for key, value in expected.items())
+
+
 def _current_review(config: ProjectConfig, kind: str, scope: str, base: str | None, fingerprint: str) -> dict[str, Any] | None:
     record = _read_json(_storage_dir(config.project) / "reviews" / fingerprint / f"{kind}-review.json")
-    return record if record and record.get("fingerprint") == fingerprint and record.get("scope") == scope and record.get("base") == base else None
+    if record is None or not _matching_gate_record(record, config, scope, base, fingerprint):
+        return None
+    findings = record.get("findings")
+    if record.get("kind") != kind or not isinstance(findings, list):
+        return None
+    if not all(isinstance(item, dict) for item in findings) or record.get("finding_count") != len(findings):
+        return None
+    return record
 
 
 def pre_publish_status(config: str | ProjectConfig, *, scope: str = "working", base: str | None = None) -> dict[str, Any]:
@@ -566,7 +583,7 @@ def pre_publish_status(config: str | ProjectConfig, *, scope: str = "working", b
         return {"schema_version": SCHEMA_VERSION, "project": project_config.project, "namespace": project_config.namespace, "scope": scope, "fingerprint": fingerprint["fingerprint"], "state": "NO_PATCH", "publishable": False, "blocking_reasons": ["no patch in selected scope"], "changed_files": []}
     review_dir = _storage_dir(project_config.project) / "reviews" / fingerprint["fingerprint"]
     verification = _read_json(review_dir / "verification.json")
-    if verification and (verification.get("fingerprint") != fingerprint["fingerprint"] or verification.get("scope") != scope or verification.get("base") != base):
+    if not _matching_gate_record(verification, project_config, scope, base, fingerprint["fingerprint"]):
         verification = None
     code = _current_review(project_config, "code", scope, base, fingerprint["fingerprint"])
     security = _current_review(project_config, "security", scope, base, fingerprint["fingerprint"])
@@ -671,4 +688,8 @@ def main(argv: list[str] | None = None, forced_command: str | None = None) -> in
         print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False, indent=2))
         return 1
     print(json.dumps(payload, ensure_ascii=False, indent=2))
+    if command == "verify-patch":
+        return 0 if payload.get("status") == "passed" else 1
+    if command == "pre-publish":
+        return 0 if payload.get("publishable") is True else 1
     return 0

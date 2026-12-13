@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
-from .config import STORAGE_DIR as HUB_STORAGE_DIR, ProjectConfig
+from .config import STORAGE_DIR as HUB_STORAGE_DIR, ProjectConfig, project_storage_path
 
 
 ENGINE_VERSION = "1"
@@ -336,7 +336,7 @@ class DecisionEngine:
                 "detail": detail if detail and status == "unsupported" else None}
 
     def _project_dir(self) -> Path:
-        return self.storage_dir / _safe_project_id(self.config.project)
+        return project_storage_path(self.storage_dir, _safe_project_id(self.config.project))
 
     def _read_cache(self, key: str) -> dict[str, Any] | None:
         path = self._project_dir() / "cache" / f"{key}.json"

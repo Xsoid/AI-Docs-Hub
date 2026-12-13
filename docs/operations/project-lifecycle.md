@@ -42,6 +42,10 @@ Verification всегда выполняет git diff --check и secret scan. Na
 
 Каждый результат относится к fingerprint, который включает project/namespace, repository identity hash, scope, base, HEAD, changed file list, staged/unstaged diff и relevant untracked bytes. Поддерживаются scopes working, staged, range и branch. Для range/branch нужен base.
 
+Fingerprint связывает запись с конкретным изменением, но не подписывает её. Поле reviewer является заявлением записавшего клиента. Hub не аутентифицирует проверяющего, не доказывает независимость проверок и не блокирует внешний push. Стороной доверия остаются владелец рабочего окружения и целостность локального хранилища.
+
+CLI `verify-patch` завершает работу с кодом 0 только при passed. `pre-publish` возвращает 0 только для PUBLISHABLE; остальные состояния, включая NO_PATCH, возвращают 1. `record-review` возвращает 0 при успешной записи даже отрицательной оценки. Во всех случаях записанный результат и причина видны в JSON.
+
 Любой relevant byte change создает новый fingerprint. Старый verification или review не переносится на новый diff.
 Для range/branch scope Hub принимает только безопасный Git revision ref и отклоняет option-like или содержащие пробелы значения base.
 

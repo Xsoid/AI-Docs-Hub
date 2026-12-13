@@ -74,5 +74,30 @@ class SecretPatternTests(unittest.TestCase):
                 self.assertEqual(scan_text_for_secrets(line)[0]["kind"], "assignment_secret")
 
 
+    def test_strong_formats_and_quoted_json_keys_are_detected(self) -> None:
+        fixtures = {
+            "bearer_header": "Authorization: Bearer " + "SymbolicPart123456789",
+            "jwt": "eyJ" + "Header0001" + "." + "SyntheticPayload01" + "." + "FakeSig0001",
+            "dsn_credential": "postgresql://" + "fixture-user" + ":" + "synthetic-123" + "@example.test/db",
+            "assignment_secret": '{"pass' + 'word": "' + 'fixture-1234567' + '"}',
+            "gitlab_token": "gl" + "pat-" + "A" * 22,
+            "slack_token": "xo" + "xb-" + "A0-" * 8 + "Z",
+        }
+        for kind, fragment in fixtures.items():
+            findings = scan_text_for_secrets(fragment)
+            self.assertIn({"kind": kind, "line": 1}, findings)
+            self.assertNotIn(fragment, repr(findings))
+
+    def test_placeholders_and_uncredentialed_examples_remain_readable(self) -> None:
+        for fragment in (
+            "Authorization: Bearer <access-token>",
+            "Authorization: Bearer $" + "{ACCESS_TOKEN}",
+            "Connect to postgresql://db.example.test/database",
+            '{"password": null}',
+            "docs/api-token.md is excluded",
+        ):
+            self.assertEqual(scan_text_for_secrets(fragment), [], fragment)
+
+
 if __name__ == "__main__":
     unittest.main()

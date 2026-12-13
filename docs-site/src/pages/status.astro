@@ -1,4 +1,7 @@
 ---
+import { localPort } from '../runtime-settings';
+const docsPort = localPort('DOCS_PORT', 4321);
+const fixPort = localPort('FIX_PORT', 4322);
 const title = 'AI Docs Hub — Control Center';
 ---
 
@@ -45,11 +48,11 @@ const title = 'AI Docs Hub — Control Center';
     @media(max-width:680px){.shell{width:min(100% - 20px,1440px);padding-top:12px}.topbar,.footer{align-items:stretch;flex-direction:column}.connect-intro{grid-template-columns:1fr}.nav{width:100%}.nav>*{flex:1}.hero{padding:23px 18px;border-radius:18px}.hero h2{font-size:38px}.system-grid,.service-grid,.form-grid{grid-template-columns:1fr}.field.full{grid-column:auto}.project-header{grid-template-columns:1fr;padding:18px}.metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.project-overview,.service-area{padding:16px}.section-heading{align-items:start;flex-direction:column;gap:6px}}
   </style>
 </head>
-<body>
+<body data-fix-port={fixPort}>
 <main class="shell">
   <header class="topbar"><div class="brand"><div class="mark">AI</div><div><h1>AI Docs Hub</h1><p>Project control center</p></div></div><nav class="nav"><button class="button primary" id="refresh" type="button">Обновить</button><a class="link-button" href="/">Документация</a></nav></header>
   <section class="hero" id="hero" data-state="loading">
-    <div class="hero-main"><div class="eyebrow"><span class="state-dot"></span><span id="stateLabel">Проверяю инфраструктуру</span></div><h2 id="headline">Собираю картину хаба</h2><p class="hero-copy" id="summaryText">Runtime, проекты и подключаемые подсистемы появятся после первой проверки.</p><div class="hero-meta"><span class="meta-chip" id="checkedAt">Последняя проверка: —</span><span class="meta-chip" id="projectCount">Проекты: —</span><span class="meta-chip">localhost:4321</span></div><div class="error-box" id="errorBox"></div>
+    <div class="hero-main"><div class="eyebrow"><span class="state-dot"></span><span id="stateLabel">Проверяю инфраструктуру</span></div><h2 id="headline">Собираю картину хаба</h2><p class="hero-copy" id="summaryText">Runtime, проекты и подключаемые подсистемы появятся после первой проверки.</p><div class="hero-meta"><span class="meta-chip" id="checkedAt">Последняя проверка: —</span><span class="meta-chip" id="projectCount">Проекты: —</span><span class="meta-chip">{`localhost:${docsPort}`}</span></div><div class="error-box" id="errorBox"></div>
       <div class="operation-panel" id="operationPanel" data-visible="false" data-state="idle"><div class="operation-head"><span id="operationTitle">Операция</span><span id="operationState">Ожидание</span></div><p class="operation-message" id="operationMessage"></p><div class="operation-progress"><span></span></div><p class="operation-meta" id="operationMeta"></p></div>
     </div><aside class="hero-side"><h3>Сейчас важно</h3><div id="nextSteps"><div class="next-step">Получаю актуальные данные.</div></div></aside>
   </section>
@@ -68,7 +71,7 @@ docs/**/*.md</textarea></div><div class="field"><label>Дополнительн�
   <footer class="footer"><span>Live status обновляется каждые 10 секунд, кроме открытого редактирования.</span><a href="https://xsoid.net/">© Xsoid.Net</a><span id="apiPath">Источник: /api/hub-status.json</span></footer>
 </main>
 <script is:inline>
-  const fixApiBase='http://127.0.0.1:4322';
+  const fixApiBase=`http://127.0.0.1:${document.body.dataset.fixPort}`;
   const systemDefs={runtime:['RT','Runtime'],'docs-site':['UI','Docs site'],repository:['HC','Repository health'],mcp:['MC','MCP bridge'],watcher:['WA','Watcher'],storage:['ST','Storage']};
   const serviceDefs=[['rag','Docs RAG','Проектный индекс документов'],['generated','Generated context','Project page и llms context'],['mkdocs','Source discovery','MkDocs adapter и effective paths'],['docs-readiness','Docs readiness','Покрытие и рекомендации'],['skill-intelligence','Skill Intelligence','Свежесть skills audit'],['project-lifecycle','Project lifecycle','Patch gate и reviews'],['codebase-memory','Code graph','Граф кода, MCP и routing rules']];
   const hero=document.getElementById('hero'),refreshButton=document.getElementById('refresh'),operationPanel=document.getElementById('operationPanel'); let refreshing=false,fixing=false,saving=false;

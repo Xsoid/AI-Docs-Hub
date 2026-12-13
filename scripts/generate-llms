@@ -88,11 +88,15 @@ def read_project_docs() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         if secret_report["blocked_count"]:
             warnings.append({"project": config.project, "skipped": True, "secret_report": secret_report})
             continue
+        local_docs = []
         for path in collect_project_files(config):
             rel = path.relative_to(config.root.resolve()).as_posix()
             raw = path.read_text(encoding="utf-8", errors="replace")
+            if scan_text_for_secrets(raw):
+                warnings.append({"project": config.project, "skipped": True, "reason": "source changed during scan"})
+                break
             meta, body = parse_frontmatter(raw)
-            docs.append(
+            local_docs.append(
                 {
                     "scope": "project",
                     "project": config.project,
@@ -102,6 +106,8 @@ def read_project_docs() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
                     "content": body,
                 }
             )
+        else:
+            docs.extend(local_docs)
     return docs, warnings
 
 

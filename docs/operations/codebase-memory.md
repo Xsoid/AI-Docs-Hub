@@ -29,7 +29,11 @@ make codebase-memory-index PROJECT=project-name
 make codebase-memory-status PROJECT=project-name
 ```
 
-Installer запускается с `--skip-config`, поэтому он не меняет agent instructions, hooks или MCP configs. MCP entry добавляется вручную через `mcp/codebase_memory_proxy.py --project project-name`, использует `CBM_CACHE_DIR` внутри ignored `storage/`, фиксирует project scope и не публикует mutating tools агенту.
+Установка скачивает фиксированный архив релиза, проверяет SHA-256 и атомарно заменяет только бинарник. Удалённый installer не запускается. Agent instructions, hooks и конфигурации клиентов не меняются. При сбое рабочий бинарник остаётся на месте.
+
+Чтобы обновить версию, замените номер и контрольные суммы официальных архивов в `scripts/codebase-memory-install`. Поддерживаются macOS и Linux на x86-64 и ARM64.
+
+MCP entry добавляется отдельно через `mcp/codebase_memory_proxy.py --project project-name`. Контур использует `CBM_CACHE_DIR` внутри ignored `storage/`, фиксирует project scope и не публикует mutating tools агенту.
 
 Индексирование explicit-only: `auto_index=false`, `auto_watch=false`. Wrapper разрешает режимы `fast`, `moderate` и `full`, но штатная Make-команда использует `moderate`.
 

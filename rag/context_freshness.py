@@ -17,6 +17,7 @@ from .config import (
     expand_path_variables,
     get_project_config,
     is_hardcoded_absolute_root,
+    project_storage_path,
 )
 from .project_lifecycle import (
     _git_root,
@@ -238,18 +239,14 @@ def context_fingerprint(project: str | ProjectConfig) -> str:
 
 
 def _snapshot_project_dir(config: ProjectConfig) -> Path:
-    root = SNAPSHOT_DIR.resolve()
-    project_dir = (SNAPSHOT_DIR / config.project).resolve()
-    if not project_dir.is_relative_to(root):
-        raise ValueError("Context snapshot path escapes local Hub storage")
-    return project_dir
+    return project_storage_path(SNAPSHOT_DIR, config.project)
 
 
 def _snapshot_path(config: ProjectConfig, snapshot_id: str) -> Path:
     if not SNAPSHOT_ID_RE.fullmatch(snapshot_id):
         raise ValueError("Invalid context snapshot id")
-    path = (_snapshot_project_dir(config) / f"{snapshot_id}.json").resolve()
-    if not path.parent.is_relative_to(SNAPSHOT_DIR.resolve()):
+    path = _snapshot_project_dir(config) / f"{snapshot_id}.json"
+    if path.is_symlink():
         raise ValueError("Context snapshot path escapes local Hub storage")
     return path
 

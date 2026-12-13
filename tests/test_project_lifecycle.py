@@ -271,6 +271,36 @@ class ProjectLifecycleTests(unittest.TestCase):
             )
             self.assertEqual(pre_publish_status(self.config)["state"], "SECURITY_REVIEW_FAILED")
 
+    def test_cli_status_reflects_gate_and_verification_outcomes(self) -> None:
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        with patch("rag.project_lifecycle.get_project_config", return_value=self.config), \
+             patch("rag.project_lifecycle.LIFECYCLE_STORAGE_DIR", self.storage), redirect_stdout(StringIO()):
+            self.assertEqual(lifecycle_main(["pre-publish", "--project", self.config.project]), 1)
+            (self.root / "app.py").write_text("print('new')\n", encoding="utf-8")
+            self.assertEqual(lifecycle_main(["pre-publish", "--project", self.config.project]), 1)
+            with patch("rag.project_lifecycle.verify_patch", return_value={"status": "failed"}):
+                self.assertEqual(lifecycle_main(["verify-patch", "--project", self.config.project]), 1)
+            verification = verify_patch(self.config)
+            for kind in ("code", "security"):
+                record_review(self.config, kind=kind, scope="working", base=None,
+                              fingerprint=verification["fingerprint"], status="passed", findings=[])
+            self.assertEqual(lifecycle_main(["pre-publish", "--project", self.config.project]), 0)
+
+    def test_review_with_changed_kind_or_identity_is_not_accepted(self) -> None:
+        (self.root / "app.py").write_text("print('new')\n", encoding="utf-8")
+        with patch("rag.project_lifecycle.LIFECYCLE_STORAGE_DIR", self.storage):
+            verification = verify_patch(self.config)
+            fingerprint = verification["fingerprint"]
+            good = record_review(self.config, kind="code", scope="working", base=None,
+                                 fingerprint=fingerprint, status="passed", findings=[])
+            stored = self.storage / self.config.project / "reviews" / fingerprint / "code-review.json"
+            for field, value in (("kind", "security"), ("namespace", "other"), ("findings", [None])):
+                with self.subTest(field=field):
+                    stored.write_text(json.dumps({**good, field: value}), encoding="utf-8")
+                    self.assertEqual(pre_publish_status(self.config)["state"], "CODE_REVIEW_REQUIRED")
+
     def test_review_eval_catalogs_cover_safe_and_targeted_cases(self) -> None:
         hub_root = Path(__file__).resolve().parents[1]
         code_catalog = json.loads((hub_root / ".agents/skills/code-review/evals/catalog.json").read_text(encoding="utf-8"))

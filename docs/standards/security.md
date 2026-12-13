@@ -18,10 +18,14 @@ AI Docs Hub читает локальные проектные файлы, по�
 - private key blocks;
 - AWS-like keys;
 - GitHub tokens;
-- OpenAI-like keys;
+- OpenAI-like keys, GitLab tokens и Slack tokens;
+- значения в заголовке Authorization Bearer, JWT и строки подключения к БД с паролем;
+- JSON и YAML scalar assignments с секретоподобными ключами, включая ключи в кавычках;
 - generic `secret`, `token`, `password`, `api_key` assignments. Unquoted call expression, например `password: z.string().min(8)`, и identifier без цифр, закрывающий вызов (`api_key=api_key)`, `session: URLSession)`), считаются кодом, а не значением.
 
 Если scan находит suspicious content, indexing/generated read для этого project должен быть blocked или skipped с warning.
+
+Это эвристика, а не гарантия обнаружения любых секретов. Имена исключённых файлов не ослабляются.
 
 Lite RAG indexing использует режим skip: suspicious source files не читаются в chunks, а список пропусков сохраняется в index security metadata и показывается в status diagnostics.
 

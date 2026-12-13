@@ -1,8 +1,11 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
+import { localPort } from './src/runtime-settings.ts';
 
 export default defineConfig({
-  site: 'http://localhost:4321',
+  site: `http://localhost:${localPort('DOCS_PORT', 4321)}`,
+  server: { host: '127.0.0.1', port: localPort('DOCS_PORT', 4321) },
+  vite: { server: { strictPort: true } },
   integrations: [
     starlight({
       title: 'AI Docs Hub',

@@ -8,11 +8,10 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import CONFIGS_DIR, HUB_ROOT, ProjectConfig, load_project_configs, validate_project_config
+from .config import CONFIGS_DIR, HUB_ROOT, ProjectConfig, load_project_configs, normalized_identity, validate_project_config, valid_identity
 
 
 PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}$")
-NAMESPACE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$")
 EDITABLE_FIELDS = {
     "title",
     "namespace",
@@ -119,7 +118,7 @@ def _validated_payload(payload: dict[str, Any], *, creating: bool) -> tuple[str,
     if not PROJECT_RE.fullmatch(project):
         raise ProjectConfigEditError("project must use lowercase letters, numbers and hyphens")
     namespace = _string(payload.get("namespace", project), "namespace", limit=128)
-    if not NAMESPACE_RE.fullmatch(namespace):
+    if not valid_identity(namespace, namespace=True):
         raise ProjectConfigEditError("namespace contains unsupported characters")
     title = _string(payload.get("title", project), "title", limit=120)
     root = _string(payload.get("root"), "root")
@@ -193,6 +192,14 @@ def save_project_config(
         data[field] = editable[field]
     data["project"] = project
     data["schema_version"] = 1
+
+    for other in existing.values():
+        if mode == "update" and other.project == project:
+            continue
+        if normalized_identity(other.project) == normalized_identity(project):
+            raise ProjectConfigEditError("project id conflicts with an existing config")
+        if normalized_identity(other.namespace) == normalized_identity(data["namespace"]):
+            raise ProjectConfigEditError("namespace conflicts with an existing config")
 
     serialized = dump_project_yaml(data)
     with tempfile.TemporaryDirectory(prefix="ai-docs-project-config-") as validation_dir:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -19,18 +20,17 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from rag.config import is_unbound_example_config, load_project_configs, validate_project_config  # noqa: E402
+from rag.config import STORAGE_DIR, is_unbound_example_config, load_project_configs, validate_project_config  # noqa: E402
 from rag.docs_quality import documentation_readiness  # noqa: E402
 from rag.health import run_healthcheck  # noqa: E402
 from rag.sources import build_source_plan  # noqa: E402
 from rag.skill_intelligence import get_stored_skill_intelligence_status  # noqa: E402
 from rag.project_lifecycle import lifecycle_status  # noqa: E402
+from rag.runtime_settings import docs_port  # noqa: E402
 from rag.storage_retention import find_orphans  # noqa: E402
 from rag.runtime_logs import RUNTIME_STDERR_LOG as LAUNCHD_STDERR_LOG, RUNTIME_STDOUT_LOG as LAUNCHD_STDOUT_LOG  # noqa: E402
 
-DOCS_URL = "http://localhost:4321/"
-DOCS_HEALTH_URL = "http://localhost:4321/status/"
-RUNTIME_DIR = ROOT / "storage" / "runtime"
+RUNTIME_DIR = STORAGE_DIR / "runtime"
 HUB_DEV_STATUS_PATH = RUNTIME_DIR / "hub-dev.status.json"
 LAUNCHD_LABEL = "local.ai-docs-hub.runtime"
 LAUNCHD_PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
@@ -129,7 +129,7 @@ def launchd_state() -> dict[str, Any]:
 
 def hub_dev_status() -> tuple[dict[str, Any] | None, float | None, str | None]:
     if not HUB_DEV_STATUS_PATH.exists():
-        return None, None, f"no heartbeat at {HUB_DEV_STATUS_PATH.relative_to(ROOT)}"
+        return None, None, f"no heartbeat at {HUB_DEV_STATUS_PATH.name}"
     try:
         data = json.loads(HUB_DEV_STATUS_PATH.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -1287,7 +1287,7 @@ def render_human(overall: str, components: list[Component]) -> str:
         next_steps.append("watcher heartbeat is produced by make hub-dev")
     if by_name["storage"].status == "warning":
         next_steps.append("review orphan project storage: make storage-prune")
-    lines.extend(["", "runtime:", f"{HUB_DEV_STATUS_PATH.relative_to(ROOT)}"])
+    lines.extend(["", "runtime:", f"{HUB_DEV_STATUS_PATH.name}"])
     if next_steps:
         lines.append("")
         lines.append("next:")
@@ -1298,7 +1298,7 @@ def render_human(overall: str, components: list[Component]) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Show live AI Docs Hub runtime status.")
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
-    parser.add_argument("--url", default=DOCS_HEALTH_URL, help=f"Docs-site health URL. Default: {DOCS_HEALTH_URL}")
+    parser.add_argument("--url", help="Override the local docs-site health URL.")
     parser.add_argument("--timeout", type=float, default=5.0, help="Network/MCP timeout in seconds.")
     parser.add_argument(
         "--docs-site-self-ok",
@@ -1312,6 +1312,18 @@ def main() -> int:
         help="Seconds before hub-dev watcher heartbeat is considered stale.",
     )
     args = parser.parse_args()
+
+    if args.url is None:
+        try:
+            active, _, _ = hub_dev_status()
+            docs_url = (active or {}).get("children", {}).get("docs-site", {}).get("health_url")
+            fallback = f"http://127.0.0.1:{docs_port()}/status/"
+            if isinstance(docs_url, str) and re.fullmatch(r"http://(?:localhost|127\.0\.0\.1):[0-9]{1,5}/status/", docs_url):
+                args.url = docs_url
+            else:
+                args.url = fallback
+        except ValueError as exc:
+            parser.error(str(exc))
 
     repository, rag = check_repository_and_rag()
     projects = check_project_configs()

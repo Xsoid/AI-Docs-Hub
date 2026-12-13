@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import math
 import os
 import re
+import stat
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -18,6 +22,7 @@ from .sources import build_source_plan
 
 MAX_FILE_BYTES = 1_000_000
 MAX_READ_DOC_BYTES = 250_000
+INDEX_LOCK_TIMEOUT = 60.0
 CHUNK_CHARS = 3200
 CHUNK_OVERLAP = 300
 TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9_]+")
@@ -187,7 +192,57 @@ def chunk_document(source_path: str, text: str) -> list[dict[str, Any]]:
     return chunks
 
 
+def _withdraw_index_with_blocked_sources(path: Path, blocked: set[str]) -> None:
+    if not blocked:
+        return
+    try:
+        index = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    except ValueError:
+        # A corrupt index cannot provide a reliable source list.
+        path.unlink(missing_ok=True)
+        return
+    if not isinstance(index, dict) or not isinstance(index.get("chunks"), list):
+        path.unlink(missing_ok=True)
+        return
+    if any(not isinstance(chunk, dict) or chunk.get("source_path") in blocked for chunk in index["chunks"]):
+        path.unlink(missing_ok=True)
+
+
+@contextmanager
+def _project_index_lock(config: ProjectConfig) -> Iterator[None]:
+    path = config.index_path
+    if path.parent != INDEX_DIR:
+        raise ValueError("Invalid project index location")
+    INDEX_DIR.mkdir(parents=True, exist_ok=True)
+    lock = path.with_suffix(".writer.lock")
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("Index writer lock must be a regular file with one link")
+        deadline = time.monotonic() + INDEX_LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"Index is still being built for '{config.project}'. Retry later.") from None
+                time.sleep(min(0.05, remaining))
+        yield
+    finally:
+        os.close(fd)
+
+
 def build_index(config: ProjectConfig, reindex: bool = False) -> dict[str, Any]:
+    with _project_index_lock(config):
+        return _build_index(config, reindex)
+
+
+def _build_index(config: ProjectConfig, reindex: bool) -> dict[str, Any]:
     start_time = time.time()
     log_index_started(config.project, reindex=reindex)
 
@@ -195,8 +250,7 @@ def build_index(config: ProjectConfig, reindex: bool = False) -> dict[str, Any]:
         secret_report = check_project_secrets(config)
         blocked_files = [str(f["source_path"]) for f in secret_report.get("blocked", [])]
         blocked_file_set = set(blocked_files)
-        if secret_report["blocked_count"]:
-            log_secret_scan_blocked(config.project, secret_report["blocked_count"], blocked_files)
+        _withdraw_index_with_blocked_sources(config.index_path, blocked_file_set)
 
         # Preserve existing index: do not delete it before publication.
         # os.replace() atomically swaps the temp file into place, so readers
@@ -215,6 +269,16 @@ def build_index(config: ProjectConfig, reindex: bool = False) -> dict[str, Any]:
             if not is_included(rel, source_plan.include) or is_excluded(rel, source_plan.exclude):
                 continue
             text, truncated = _read_text(path)
+            # Validate the exact bytes that will be indexed, not just the earlier scan.
+            findings = scan_text_for_secrets(text)
+            if findings:
+                _withdraw_index_with_blocked_sources(config.index_path, {rel})
+                blocked_files.append(rel)
+                secret_report["blocked"].append({
+                    "source_path": rel, "reason": "secret_pattern",
+                    "findings": findings, "truncated": truncated,
+                })
+                continue
             digest = content_hash(text)
             stat = path.stat()
             doc_chunks = chunk_document(rel, text)
@@ -247,6 +311,11 @@ def build_index(config: ProjectConfig, reindex: bool = False) -> dict[str, Any]:
                     "truncated_source": truncated,
                 }
             )
+
+        secret_report["scanned_count"] = len(documents)
+        secret_report["blocked_count"] = len(blocked_files)
+        if blocked_files:
+            log_secret_scan_blocked(config.project, len(blocked_files), blocked_files)
 
         index = {
             "schema_version": 1,
@@ -323,11 +392,84 @@ def load_index(project: str) -> dict[str, Any]:
     config = get_project_config(project)
     if not config.index_path.exists():
         raise FileNotFoundError(f"Index not found for project '{project}'. Run: make index PROJECT={project}")
-    return json.loads(config.index_path.read_text(encoding="utf-8"))
+    index = json.loads(config.index_path.read_text(encoding="utf-8"))
+    if not _index_matches_binding(config, index):
+        raise ValueError("Index does not match the current project binding; rebuild it")
+    return index
+
+
+def _index_matches_binding(config: ProjectConfig, index: Any) -> bool:
+    return isinstance(index, dict) and (
+        index.get("project"), index.get("namespace"), index.get("root")
+    ) == (config.project, config.namespace, str(config.root))
 
 
 def search_index(project: str, query: str, limit: int = 8, path_filter: str | None = None, min_confidence: float = 0.0) -> dict[str, Any]:
-    index = load_index(project)
+    return _search_loaded_index(project, load_index(project), query, limit, path_filter, min_confidence)
+
+
+def _checked_index_status(config: ProjectConfig, index: Any) -> str:
+    if not _index_matches_binding(config, index):
+        return "invalid"
+
+    documents = index.get("documents")
+    if not isinstance(documents, list) or not isinstance(index.get("chunks"), list):
+        return "invalid"
+    indexed = {}
+    for document in documents:
+        if not isinstance(document, dict):
+            return "invalid"
+        path, digest = document.get("source_path"), document.get("content_hash")
+        if not isinstance(path, str) or not isinstance(digest, str) or path in indexed:
+            return "invalid"
+        indexed[path] = digest
+
+    root = config.root.resolve()
+    files = {path.relative_to(root).as_posix(): path for path in collect_project_files(config)}
+    if indexed.keys() != files.keys():
+        return "stale"
+    for relative, path in files.items():
+        text, truncated = _read_text(path)
+        if truncated or indexed[relative] != content_hash(text):
+            return "stale"
+    for chunk in index["chunks"]:
+        if not isinstance(chunk, dict):
+            return "invalid"
+        path = chunk.get("source_path")
+        if not isinstance(path, str) or path not in indexed or chunk.get("content_hash") != indexed[path]:
+            return "invalid"
+    return "fresh"
+
+
+def lookup_current_docs(config: ProjectConfig, query: str, limit: int = 4) -> dict[str, Any]:
+    """Only return snippets when the selected index matches all allowed source files."""
+    output: dict[str, Any] = {"project": config.project, "namespace": config.namespace, "results": []}
+    try:
+        index = json.loads(config.index_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {**output, "status": "missing"}
+    except (ValueError, UnicodeError):
+        return {**output, "status": "invalid"}
+    status = _checked_index_status(config, index)
+    if status != "fresh":
+        return {**output, "status": status}
+    response = _search_loaded_index(config.project, index, query, limit=limit)
+    output["results"] = [
+        {
+            "source_path": hit["source_path"],
+            "heading": hit["heading"],
+            "snippet": hit["snippet"][:317].rstrip() + "..." if len(hit["snippet"]) > 320 else hit["snippet"],
+            "confidence": hit["confidence"],
+        }
+        for hit in response["results"]
+    ]
+    return {**output, "status": status, "indexed_at": index.get("indexed_at")}
+
+
+def _search_loaded_index(
+    project: str, index: dict[str, Any], query: str, limit: int = 8,
+    path_filter: str | None = None, min_confidence: float = 0.0,
+) -> dict[str, Any]:
     chunks = list(index.get("chunks") or [])
     if path_filter:
         path_filter_lower = path_filter.lower()

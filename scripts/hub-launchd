@@ -20,6 +20,7 @@ LAUNCH_AGENTS_DIR = Path.home() / "Library" / "LaunchAgents"
 PLIST_PATH = LAUNCH_AGENTS_DIR / f"{LABEL}.plist"
 sys.path.insert(0, str(ROOT))
 
+from rag.runtime_settings import docs_port, fix_port  # noqa: E402
 from rag.runtime_logs import LOG_DIR, RUNTIME_STDERR_LOG as STDERR_LOG, RUNTIME_STDOUT_LOG as STDOUT_LOG  # noqa: E402
 
 
@@ -60,6 +61,8 @@ def plist_data() -> dict[str, Any]:
     environment = {
         "ASTRO_TELEMETRY_DISABLED": "1",
         "PYTHONUNBUFFERED": "1",
+        "DOCS_PORT": str(docs_port()),
+        "FIX_PORT": str(fix_port()),
         "npm_config_cache": str(ROOT / ".npm-cache"),
     }
     if os.environ.get("PATH"):

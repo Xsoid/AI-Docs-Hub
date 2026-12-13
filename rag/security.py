@@ -52,6 +52,20 @@ SECRET_PATTERNS = [
             r"['\"]?[^\s'\"]{8,}"
         ),
     ),
+    (
+        "assignment_secret",
+        re.compile(
+            r"(?i)\b(api[_-]?key|secret|token|password|passwd|credential|cookie|session)\b[\"']\s*(?::=|[:=])(?![:=])\s*"
+            r"(?![A-Za-z_$][\w$.]*\("
+            r"|[A-Za-z_$][A-Za-z_$.:]*(?:<[^'\"\d]*>)?[?!]?(?:[,;)\]}]|\s*$|\s+->|\s*\{))"
+            r"['\"]?[^\s'\"]{8,}"
+        ),
+    ),
+    ("bearer_header", re.compile(r"(?i)\bauthorization[\"']?\s*:\s*[\"']?bearer\s+[A-Za-z0-9._~+/-]{16,}={0,2}(?=$|[\s\"',;])")),
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")),
+    ("dsn_credential", re.compile(r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?)://[^:/@\s]+:[^/@\s<>{}]+@")),
+    ("gitlab_token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{15,}\b")),
 ]
 
 

@@ -21,6 +21,7 @@ DEFAULT_PATH_VARIABLES = {
     "AI_DOCS_PROJECTS_ROOT": HUB_ROOT.parent,
 }
 SCHEMA_VERSION = 1
+IDENTITY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 PROJECT_CONFIG_FIELDS = {
     "schema_version",
     "project",
@@ -77,11 +78,26 @@ class ProjectConfig:
 
     @property
     def index_path(self) -> Path:
-        return INDEX_DIR / f"{self.project}.json"
+        return project_storage_path(INDEX_DIR, self.project, ".json")
+
+
+def valid_identity(value: str, *, namespace: bool = False) -> bool:
+    limit = 128 if namespace else 80
+    return isinstance(value, str) and len(value) <= limit and IDENTITY_RE.fullmatch(value) is not None
+
+
+def project_storage_path(base: Path, project: str, suffix: str = "") -> Path:
+    if not valid_identity(project):
+        raise ValueError("Invalid project identifier for local storage")
+    target = base / f"{project}{suffix}"
+    if target.parent != base or target.is_symlink():
+        raise ValueError("Invalid project artifact path in local storage")
+    return target
 
 
 def load_project_configs(configs_dir: Path = CONFIGS_DIR) -> dict[str, ProjectConfig]:
     configs: dict[str, ProjectConfig] = {}
+    seen: dict[str, set[str]] = {"project": set(), "namespace": set()}
     if not configs_dir.exists():
         return configs
     for path in sorted([*configs_dir.glob("*.yaml"), *configs_dir.glob("*.yml")]):
@@ -90,6 +106,11 @@ def load_project_configs(configs_dir: Path = CONFIGS_DIR) -> dict[str, ProjectCo
         if any(issue["level"] == "error" for issue in schema_issues):
             raise ProjectConfigSchemaError(path, schema_issues)
         config = _config_from_data(path, data)
+        for field, identities in seen.items():
+            identity = normalized_identity(getattr(config, field))
+            if identity in identities:
+                raise ProjectConfigSchemaError(path, [_duplicate_identity(field, identity)])
+            identities.add(identity)
         configs[config.project] = config
     return configs
 
@@ -262,6 +283,10 @@ def validate_project_config_schema(data: Any) -> list[dict[str, str]]:
             error("invalid_type", field, f"Project config field '{field}' must be a string")
         elif field in data and not data[field].strip():
             error("invalid_value", field, f"Project config field '{field}' must not be empty")
+    for field in ("project", "namespace"):
+        value = data.get(field)
+        if isinstance(value, str) and value.strip() and not valid_identity(value, namespace=field == "namespace"):
+            error("invalid_value", field, f"{field} must be a bounded letters/digits identifier with optional '.', '_' or '-'")
     for field in LIST_FIELDS:
         if field not in data:
             continue
@@ -343,8 +368,18 @@ def validate_project_config_schema(data: Any) -> list[dict[str, str]]:
     return issues
 
 
-def _normalized_identity(value: str) -> str:
+def normalized_identity(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", value.casefold()).strip("-")
+
+
+def _duplicate_identity(field: str, identity: str) -> dict[str, str]:
+    return {
+        "level": "error",
+        "category": "semantic",
+        "code": f"duplicate_{field}",
+        "field": field,
+        "message": f"Duplicate {field} after normalization: {identity}",
+    }
 
 
 def validate_all_configs(configs_dir: Path = CONFIGS_DIR) -> dict[str, list[dict[str, str]]]:
@@ -375,16 +410,10 @@ def validate_all_configs(configs_dir: Path = CONFIGS_DIR) -> dict[str, list[dict
         groups: dict[str, list[ProjectConfig]] = {}
         for config in configs:
             value = getattr(config, identity_field)
-            groups.setdefault(_normalized_identity(value), []).append(config)
+            groups.setdefault(normalized_identity(value), []).append(config)
         for identity, duplicates in sorted(groups.items()):
             if len(duplicates) < 2 or not identity:
                 continue
             for config in duplicates:
-                reports[report_keys[config.config_path]].append({
-                    "level": "error",
-                    "category": "semantic",
-                    "code": f"duplicate_{identity_field}",
-                    "field": identity_field,
-                    "message": f"Duplicate {identity_field} after normalization: {identity}",
-                })
+                reports[report_keys[config.config_path]].append(_duplicate_identity(identity_field, identity))
     return reports

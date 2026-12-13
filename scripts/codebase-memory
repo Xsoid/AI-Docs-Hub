@@ -14,7 +14,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from rag.config import get_project_config  # noqa: E402
+from rag.config import get_project_config, project_storage_path  # noqa: E402
 
 
 DEFAULT_BINARY = ROOT / "storage" / "runtime" / "bin" / "codebase-memory-mcp"
@@ -295,7 +295,7 @@ def command_status(args: argparse.Namespace) -> int:
         details["message"] = message
         exit_code = 2
     STATUS_DIR.mkdir(parents=True, exist_ok=True)
-    (STATUS_DIR / f"{args.project}.status.json").write_text(
+    project_storage_path(STATUS_DIR, args.project, ".status.json").write_text(
         json.dumps(details, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )

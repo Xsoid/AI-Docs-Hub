@@ -1,0 +1,94 @@
+#!/usr/bin/env python3.11
+"""Install the pinned Codebase Memory release without executing its installer."""
+from __future__ import annotations
+
+import hashlib
+import os
+import platform
+import shutil
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+from urllib.request import urlopen
+
+
+VERSION = "v0.13.0"
+RELEASE = "https://github.com/DeusData/codebase-memory-mcp/releases/download"
+NAME = "codebase-memory-mcp"
+DESTINATION = Path(__file__).resolve().parents[1] / "storage/runtime/bin" / NAME
+MAX_ASSET_BYTES = 128 * 1024 * 1024
+MAX_BINARY_BYTES = 512 * 1024 * 1024
+ASSETS = {
+    ("Darwin", "arm64"): ("darwin-arm64", "c4ec889c02b6d002173090ac12edd4e4070186b09375650bdf42336be63093ba"),
+    ("Darwin", "x86_64"): ("darwin-amd64", "b09ecd25a5c48c2488372cb499ede085375eb3fd5832b6eb4560051234eab2ca"),
+    ("Linux", "aarch64"): ("linux-arm64", "22343bfbdb9736aee4ea86d210c0340109ac342f8dafc9ef7339be4d0a18393a"),
+    ("Linux", "x86_64"): ("linux-amd64", "599b1acb8330842e7a696265e33fbf00b9a251a52feb7e95fbb8fc84c9d20b89"),
+}
+
+
+def sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def download(url: str, dest: Path) -> None:
+    with urlopen(url, timeout=30) as response, dest.open("xb") as file:
+        total = 0
+        while chunk := response.read(1024 * 1024):
+            total += len(chunk)
+            if total > MAX_ASSET_BYTES:
+                raise ValueError("Release asset exceeds the maximum download size")
+            file.write(chunk)
+
+
+def stage_binary(archive: Path, binary: Path) -> None:
+    with tarfile.open(archive, "r:gz") as tar:
+        matches = [member for member in tar if member.name in {NAME, f"./{NAME}"}]
+        if len(matches) != 1 or not matches[0].isreg() or not 0 < matches[0].size <= MAX_BINARY_BYTES:
+            raise ValueError("Release archive does not contain one regular binary")
+        source = tar.extractfile(matches[0])
+        if source is None:
+            raise ValueError("Release binary cannot be read")
+        with source, binary.open("xb") as file:
+            shutil.copyfileobj(source, file)
+        if binary.stat().st_size != matches[0].size:
+            raise ValueError("Release binary is incomplete")
+    binary.chmod(0o755)
+
+
+def install(destination: Path, system: str, machine: str) -> str:
+    spec = ASSETS.get((system, machine))
+    if spec is None:
+        raise ValueError(f"Unsupported platform: {system}/{machine}")
+    suffix, digest = spec
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.is_symlink() or (destination.exists() and not destination.is_file()):
+        raise ValueError("Codebase Memory destination is not a regular file")
+    with tempfile.TemporaryDirectory(prefix=".cbm-release-", dir=destination.parent) as temporary:
+        archive, binary = Path(temporary) / "asset.tar.gz", Path(temporary) / NAME
+        download(f"{RELEASE}/{VERSION}/{NAME}-{suffix}.tar.gz", archive)
+        if sha256(archive) != digest:
+            raise ValueError("Codebase Memory release SHA-256 mismatch; installation unchanged")
+        stage_binary(archive, binary)
+        if destination.is_file() and os.access(destination, os.X_OK) and sha256(destination) == sha256(binary):
+            return "already installed"
+        os.replace(binary, destination)
+    return "installed"
+
+
+def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1:] != ["--skip-config"]:
+        print("Usage: codebase-memory-install [--skip-config] (client config is never changed)", file=sys.stderr)
+        return 2
+    try:
+        status = install(DESTINATION, platform.system(), platform.machine())
+    except (OSError, ValueError, tarfile.TarError) as exc:
+        print(f"Codebase Memory install failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"Codebase Memory {VERSION}: {status}; client configuration unchanged")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,43 @@
+name: Hub checks
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      ASTRO_TELEMETRY_DISABLED: "1"
+      AI_DOCS_PROJECTS_ROOT: ${{ runner.temp }}/ai-docs-projects
+      HUB_STORAGE_DIR: ${{ runner.temp }}/ai-docs-storage
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: docs-site/package-lock.json
+      - name: Install docs dependencies from lockfile
+        run: ./scripts/docs-npm ci
+      - name: Run unit and integration tests
+        run: make test
+      - name: Validate configurations
+        run: make validate-configs
+      - name: Validate generated documentation
+        run: make hub-pages docs-check
+      - name: Evaluate search ranking
+        run: python3.11 -m tests.search_eval
+      - name: Build docs site
+        run: make docs-build

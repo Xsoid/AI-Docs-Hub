@@ -24,9 +24,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let updatedItem = NSMenuItem(title: "Обновляется каждые 5 секунд", action: nil, keyEquivalent: "")
     private var timer: Timer?
     private var isRefreshing = false
-    private let statusURL = URL(string: "http://localhost:4321/status/")!
-    private let statusAPIURL = URL(string: "http://localhost:4321/api/hub-status.json")!
-    private let docsURL = URL(string: "http://localhost:4321/")!
+    private var docsURL: URL {
+        let environment = ProcessInfo.processInfo.environment
+        let storage = environment["HUB_STORAGE_DIR"] ?? (hubRoot + "/storage")
+        let path = URL(fileURLWithPath: storage).appendingPathComponent("runtime/hub-dev.status.json")
+        if let data = try? Data(contentsOf: path),
+           let state = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let children = state["children"] as? [String: Any],
+           let docs = children["docs-site"] as? [String: Any],
+           let raw = docs["url"] as? String,
+           let url = URL(string: raw), url.scheme == "http",
+           ["localhost", "127.0.0.1"].contains(url.host ?? ""),
+           url.user == nil, url.password == nil, url.path == "/",
+           url.query == nil, url.fragment == nil,
+           let port = url.port, (1...65535).contains(port) {
+            return url
+        }
+        let configured = Int(environment["DOCS_PORT"] ?? "") ?? 4321
+        let port = (1...65535).contains(configured) ? configured : 4321
+        return URL(string: "http://127.0.0.1:\(port)/")!
+    }
+    private var statusURL: URL { docsURL.appendingPathComponent("status", isDirectory: true) }
+    private var statusAPIURL: URL { docsURL.appendingPathComponent("api/hub-status.json") }
     private lazy var hubRoot: String = {
         if let value = ProcessInfo.processInfo.environment["AI_DOCS_HUB_ROOT"], !value.isEmpty {
             return value

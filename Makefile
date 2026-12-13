@@ -19,7 +19,7 @@ project-pages: hub-pages
 	$(PYTHON) scripts/generate-project-pages
 
 docs-dev: project-pages
-	./scripts/docs-npm run dev -- --host 0.0.0.0
+	./scripts/docs-npm run dev
 
 docs-build: project-pages
 	./scripts/docs-npm run build
@@ -101,8 +101,7 @@ test:
 	@storage=$$(mktemp -d) && HUB_STORAGE_DIR=$$storage MCP_AUDIT_DIR= $(PYTHON) -m unittest discover -s tests; status=$$?; rm -rf "$$storage"; exit $$status
 
 codebase-memory-install:
-	mkdir -p storage/runtime/bin
-	curl -fsSL https://raw.githubusercontent.com/DeusData/codebase-memory-mcp/main/install.sh | bash -s -- --standard --dir="$(CURDIR)/storage/runtime/bin" --skip-config
+	$(PYTHON) scripts/codebase-memory-install --skip-config
 
 codebase-memory-status:
 	$(PYTHON) scripts/codebase-memory status --project "$(PROJECT)"

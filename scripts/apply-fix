@@ -248,11 +248,13 @@ def action_project_lifecycle(project: str | None, command_name: str) -> dict[str
     if command_name == "onboard-project":
         command.append("--write")
     result = command_result(command, timeout=300)
-    require_ok(result, f"failed to run {command_name} for {project}")
     try:
         payload = json.loads(result["stdout"])
     except json.JSONDecodeError as exc:
+        require_ok(result, f"failed to run {command_name} for {project}")
         raise FixError(f"{command_name} returned invalid JSON", details={"command_result": result}) from exc
+    if not (command_name == "verify-patch" and result["returncode"] == 1 and payload.get("status") == "failed"):
+        require_ok(result, f"failed to run {command_name} for {project}")
     return {
         "status": "ok" if payload.get("status") not in {"error", "failed"} else "warning",
         "message": f"{command_name} completed for {project}",

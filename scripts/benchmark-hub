@@ -1,0 +1,90 @@
+#!/usr/bin/env python3.11
+"""Benchmark Hub operations with generated local fixtures only."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import resource
+import runpy
+import statistics
+import sys
+import tempfile
+import time
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+
+def millis(operation, count):
+    durations = []
+    for _ in range(count):
+        started = time.perf_counter()
+        operation()
+        durations.append((time.perf_counter() - started) * 1000)
+    return {"median_ms": round(statistics.median(durations), 2), "max_ms": round(max(durations), 2)}
+
+
+def run(base: Path, projects: int, documents: int, samples: int) -> dict:
+    from rag.config import load_project_configs
+    from rag.lite import build_index, lookup_current_docs, search_index
+    from rag.project_context import build_project_context
+
+    snapshot = runpy.run_path(str(ROOT / "scripts/watch-project"))["snapshot_project"]
+    configs_dir = base / "configs"
+    configs_dir.mkdir()
+    for i in range(projects):
+        name = f"synthetic-{i:02}"
+        root = base / name
+        root.mkdir()
+        (configs_dir / f"{name}.yaml").write_text(
+            f"schema_version: 1\nproject: {name}\nroot: {root}\n"
+            "docs_backend: standard\ninclude:\n  - '*.md'\n", encoding="utf-8",
+        )
+        for j in range(documents):
+            text = (f"# Deployment procedure {j}\n\n"
+                    f"Worker handover for {name}. Validate queue and monitor health checks.\n\n"
+                    * 12)
+            (root / f"guide-{j:03}.md").write_text(text, encoding="utf-8")
+    config = load_project_configs(configs_dir)["synthetic-00"]
+    config = replace(config, config_path=ROOT / "configs/projects/example.yaml")
+    before = resource.getrusage(resource.RUSAGE_SELF)
+    with patch("rag.lite.get_project_config", return_value=config):
+        phases = {
+            "config_loading": millis(lambda: load_project_configs(configs_dir), samples),
+            "index_one_project": millis(lambda: build_index(config), min(samples, 3)),
+            "search": millis(lambda: search_index(config.project, "worker handover", limit=4), samples),
+            "verify_freshness_and_search": millis(lambda: lookup_current_docs(config, "worker handover"), samples),
+            "context_manifest": millis(lambda: build_project_context(config), samples),
+            "watcher_poll_all": millis(lambda: [snapshot(p) for p in load_project_configs(configs_dir).values()], samples),
+        }
+    after = resource.getrusage(resource.RUSAGE_SELF)
+    rss_kib = after.ru_maxrss / 1024 if sys.platform == "darwin" else after.ru_maxrss
+    return {"projects": projects, "documents_per_project": documents, "samples": samples,
+            "python": sys.version.split()[0], "peak_rss_kib": round(rss_kib),
+            "fixture_source_bytes": sum(p.stat().st_size for p in base.glob("synthetic-*/*.md")),
+            "one_index_bytes": config.index_path.stat().st_size,
+            "reported_input_blocks": after.ru_inblock - before.ru_inblock,
+            "reported_output_blocks": after.ru_oublock - before.ru_oublock,
+            "phases": phases}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--projects", type=int, default=20, choices=range(1, 51), metavar="1..50")
+    parser.add_argument("--documents", type=int, default=30, choices=range(1, 101), metavar="1..100")
+    parser.add_argument("--samples", type=int, default=5, choices=range(1, 31), metavar="1..30")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="ai-docs-bench-") as directory:
+        base = Path(directory).resolve()
+        os.environ["HUB_STORAGE_DIR"] = str(base / "storage")
+        os.environ["MCP_AUDIT_DIR"] = str(base / "audit")
+        print(json.dumps(run(base, args.projects, args.documents, args.samples), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

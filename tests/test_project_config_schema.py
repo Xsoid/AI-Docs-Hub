@@ -99,6 +99,24 @@ include:
             self.assertIn("duplicate_project", all_codes)
             self.assertIn("duplicate_namespace", all_codes)
 
+    def test_runtime_loader_rejects_duplicate_bindings_before_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            configs = Path(directory)
+            base = "schema_version: 1\nproject: Demo-Notes\nnamespace: notes\nroot: .\ninclude:\n  - README.md\n"
+            (configs / "a.yaml").write_text(base)
+            (configs / "b.yaml").write_text(base.replace("Demo-Notes", "demo_notes").replace("namespace: notes", "namespace: other"))
+            with self.assertRaises(ProjectConfigSchemaError):
+                load_project_configs(configs)
+            (configs / "b.yaml").write_text(base.replace("Demo-Notes", "second").replace("namespace: notes", "namespace: NOTES"))
+            with self.assertRaises(ProjectConfigSchemaError):
+                load_project_configs(configs)
+
+    def test_config_parser_rejects_non_identifier_values_without_writes(self) -> None:
+        for value in ("two words", "a/b", "east:blue", "a" * 140):
+            with self.subTest(value=value):
+                issues = validate_project_config_schema({"project": value, "namespace": value, "root": "."})
+                self.assertEqual({i["field"] for i in issues if i["code"] == "invalid_value"}, {"project", "namespace"})
+
     def test_empty_namespace_and_invalid_backend_are_schema_errors(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "project"

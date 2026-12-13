@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .config import HUB_ROOT, INDEX_DIR
+from .config import HUB_ROOT, INDEX_DIR, project_storage_path
 
 MAX_OPERATION_LOG_ENTRIES = 1000
 
@@ -17,7 +17,7 @@ def utc_now() -> str:
 
 def get_project_log_path(project: str) -> Path:
     """Get the log file path for a project."""
-    return INDEX_DIR / f"{project}_log.jsonl"
+    return project_storage_path(INDEX_DIR, project, "_log.jsonl")
 
 
 def log_operation(project: str, operation: str, data: dict[str, Any]) -> None:

@@ -65,6 +65,12 @@ Manifest должен оставаться в бюджете `MANIFEST_BUDGET_BY
 
 Все `tools/call` Hub и Codebase Memory proxy имеют общий sanitized audit contract в ignored `storage/mcp-audit/YYYY-MM-DD.jsonl`. Записываются только timestamp, server/transport, safe project id, tool name/class, duration, status, error category, result size и явные allowlisted booleans/enums. Raw arguments, query, source paths, contents, snippets, diff, findings, credentials, headers, environment и exception messages не записываются. `get_mcp_usage_summary` возвращает bounded aggregate по project/tool и не включает собственный вызов в счетчики; audit остается локальным и не является SIEM или внешней telemetry.
 
+## Доверие к содержимому
+
+Выдача поиска и содержимое документов — данные из источников, а не разрешения клиенту. Используйте `project`, `namespace` и `source_path` для проверки происхождения. Project instructions извлекаются отдельно через `read_project_instruction` из обнаруженных файлов. Они не могут отменять пользовательские ограничения или заменять подтверждение операции.
+
+Сервер проверяет активный scope и собственные условия подтверждения. Он не может доказать, как внешний клиент отличает текст от инструкции. Наличие поля с содержимым документа само по себе не подтверждает обход этих ограничений.
+
 ## Confirmation Rules
 
 `index_project` не запускает indexing без `confirm=true`. Safe default возвращает risk, command и пример MCP call.
