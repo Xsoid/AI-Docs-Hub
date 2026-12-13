@@ -15,9 +15,13 @@ jobs:
     env:
       PYTHONDONTWRITEBYTECODE: "1"
       ASTRO_TELEMETRY_DISABLED: "1"
-      AI_DOCS_PROJECTS_ROOT: ${{ runner.temp }}/ai-docs-projects
-      HUB_STORAGE_DIR: ${{ runner.temp }}/ai-docs-storage
     steps:
+      - name: Isolate test and docs storage
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/ai-docs-projects" "$RUNNER_TEMP/ai-docs-storage"
+          printf 'AI_DOCS_PROJECTS_ROOT=%s\nHUB_STORAGE_DIR=%s\n' \
+            "$RUNNER_TEMP/ai-docs-projects" "$RUNNER_TEMP/ai-docs-storage" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
