@@ -9,10 +9,10 @@ import re
 import stat
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .config import HUB_ROOT, INDEX_DIR, ProjectConfig, get_project_config, load_project_configs, validate_project_config
@@ -101,7 +101,9 @@ def collect_project_files(config: ProjectConfig) -> list[Path]:
     return sorted(files)
 
 
-def check_project_secrets(config: ProjectConfig) -> dict[str, Any]:
+def check_project_secrets(
+    config: ProjectConfig, *, on_blocked: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
     files = collect_project_files(config)
     blocked: list[dict[str, Any]] = []
     scanned: list[str] = []
@@ -111,11 +113,15 @@ def check_project_secrets(config: ProjectConfig) -> dict[str, Any]:
     for path in files:
         rel = path.relative_to(root).as_posix()
         if is_excluded(rel, source_plan.exclude):
+            if on_blocked is not None:
+                on_blocked(rel)
             blocked.append({"source_path": rel, "reason": "excluded_by_path"})
             continue
         text, truncated = _read_text(path)
         findings = scan_text_for_secrets(text)
         if findings:
+            if on_blocked is not None:
+                on_blocked(rel)
             blocked.append(
                 {
                     "source_path": rel,
@@ -192,21 +198,22 @@ def chunk_document(source_path: str, text: str) -> list[dict[str, Any]]:
     return chunks
 
 
-def _withdraw_index_with_blocked_sources(path: Path, blocked: set[str]) -> None:
-    if not blocked:
-        return
+def _chunk_id(namespace: str, path: str, position: int, digest: str) -> str:
+    return hashlib.sha1(f"{namespace}:{path}:{position}:{digest}".encode("utf-8")).hexdigest()
+
+
+def _withdraw_index_with_blocked_source(config: ProjectConfig, source: str) -> None:
+    path = config.index_path
     try:
         index = json.loads(path.read_text(encoding="utf-8"))
+        indexed_sources = _validated_index_documents(config, index)
     except FileNotFoundError:
         return
     except ValueError:
         # A corrupt index cannot provide a reliable source list.
         path.unlink(missing_ok=True)
         return
-    if not isinstance(index, dict) or not isinstance(index.get("chunks"), list):
-        path.unlink(missing_ok=True)
-        return
-    if any(not isinstance(chunk, dict) or chunk.get("source_path") in blocked for chunk in index["chunks"]):
+    if source in indexed_sources:
         path.unlink(missing_ok=True)
 
 
@@ -237,6 +244,22 @@ def _project_index_lock(config: ProjectConfig) -> Iterator[None]:
         os.close(fd)
 
 
+def _scan_for_index(config: ProjectConfig) -> dict[str, Any]:
+    # The writer lock must already be held. Withdraw each confirmed source
+    # immediately, even if a later document cannot be read.
+    return check_project_secrets(config, on_blocked=lambda source: _withdraw_index_with_blocked_source(config, source))
+
+
+def quarantine_index_sources(
+    config: ProjectConfig, exclude_paths: Callable[[list[str]], list[str]],
+) -> list[str]:
+    """Withdraw before saving exclusions, so failed repair cannot serve the old index."""
+    with _project_index_lock(config):
+        report = _scan_for_index(config)
+        paths = [item["source_path"] for item in report["blocked"]]
+        return exclude_paths(paths) if paths else []
+
+
 def build_index(config: ProjectConfig, reindex: bool = False) -> dict[str, Any]:
     with _project_index_lock(config):
         return _build_index(config, reindex)
@@ -247,10 +270,9 @@ def _build_index(config: ProjectConfig, reindex: bool) -> dict[str, Any]:
     log_index_started(config.project, reindex=reindex)
 
     try:
-        secret_report = check_project_secrets(config)
-        blocked_files = [str(f["source_path"]) for f in secret_report.get("blocked", [])]
+        secret_report = _scan_for_index(config)
+        blocked_files = [item["source_path"] for item in secret_report["blocked"]]
         blocked_file_set = set(blocked_files)
-        _withdraw_index_with_blocked_sources(config.index_path, blocked_file_set)
 
         # Preserve existing index: do not delete it before publication.
         # os.replace() atomically swaps the temp file into place, so readers
@@ -272,7 +294,7 @@ def _build_index(config: ProjectConfig, reindex: bool) -> dict[str, Any]:
             # Validate the exact bytes that will be indexed, not just the earlier scan.
             findings = scan_text_for_secrets(text)
             if findings:
-                _withdraw_index_with_blocked_sources(config.index_path, {rel})
+                _withdraw_index_with_blocked_source(config, rel)
                 blocked_files.append(rel)
                 secret_report["blocked"].append({
                     "source_path": rel, "reason": "secret_pattern",
@@ -284,7 +306,7 @@ def _build_index(config: ProjectConfig, reindex: bool) -> dict[str, Any]:
             doc_chunks = chunk_document(rel, text)
             chunk_ids: list[str] = []
             for idx, chunk in enumerate(doc_chunks):
-                chunk_id = hashlib.sha1(f"{config.namespace}:{rel}:{idx}:{digest}".encode("utf-8")).hexdigest()
+                chunk_id = _chunk_id(config.namespace, rel, idx, digest)
                 chunk_ids.append(chunk_id)
                 chunks.append(
                     {
@@ -392,9 +414,11 @@ def load_index(project: str) -> dict[str, Any]:
     config = get_project_config(project)
     if not config.index_path.exists():
         raise FileNotFoundError(f"Index not found for project '{project}'. Run: make index PROJECT={project}")
-    index = json.loads(config.index_path.read_text(encoding="utf-8"))
-    if not _index_matches_binding(config, index):
-        raise ValueError("Index does not match the current project binding; rebuild it")
+    try:
+        index = json.loads(config.index_path.read_text(encoding="utf-8"))
+    except ValueError:
+        raise ValueError(f"Invalid project index; run: make reindex PROJECT={config.project}") from None
+    _validated_index_documents(config, index)
     return index
 
 
@@ -404,25 +428,60 @@ def _index_matches_binding(config: ProjectConfig, index: Any) -> bool:
     ) == (config.project, config.namespace, str(config.root))
 
 
+def _validated_index_documents(config: ProjectConfig, index: Any) -> dict[str, str]:
+    if not _index_matches_binding(config, index):
+        raise ValueError("Index does not match the current project binding; rebuild it")
+    invalid = f"Invalid project index; run: make reindex PROJECT={config.project}"
+    documents, chunks = index.get("documents"), index.get("chunks")
+    if not isinstance(documents, list) or not isinstance(chunks, list):
+        raise ValueError(invalid)
+    if index.get("documents_count") != len(documents) or index.get("chunks_count") != len(chunks):
+        raise ValueError(invalid)
+    indexed: dict[str, str] = {}
+    owners: dict[str, tuple[str, str]] = {}
+    for document in documents:
+        if not isinstance(document, dict):
+            raise ValueError(invalid)
+        path, digest, ids = document.get("source_path"), document.get("content_hash"), document.get("chunk_ids")
+        if not isinstance(path, str) or not path or path in indexed:
+            raise ValueError(invalid)
+        relative = PurePosixPath(path)
+        if relative.is_absolute() or path == "." or relative.as_posix() != path or ".." in relative.parts:
+            raise ValueError(invalid)
+        if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest) or not isinstance(ids, list):
+            raise ValueError(invalid)
+        indexed[path] = digest
+        for position, identifier in enumerate(ids):
+            expected = _chunk_id(config.namespace, path, position, digest)
+            if identifier != expected or expected in owners:
+                raise ValueError(invalid)
+            owners[expected] = (path, digest)
+    for chunk in chunks:
+        if not isinstance(chunk, dict):
+            raise ValueError(invalid)
+        identifier = chunk.get("chunk_id")
+        if not isinstance(identifier, str) or identifier not in owners:
+            raise ValueError(invalid)
+        if owners.pop(identifier) != (chunk.get("source_path"), chunk.get("content_hash")):
+            raise ValueError(invalid)
+        if (chunk.get("project"), chunk.get("namespace")) != (config.project, config.namespace):
+            raise ValueError(invalid)
+        if not all(isinstance(chunk.get(key), str) for key in ("heading", "section", "text")):
+            raise ValueError(invalid)
+    if owners:
+        raise ValueError(invalid)
+    return indexed
+
+
 def search_index(project: str, query: str, limit: int = 8, path_filter: str | None = None, min_confidence: float = 0.0) -> dict[str, Any]:
     return _search_loaded_index(project, load_index(project), query, limit, path_filter, min_confidence)
 
 
 def _checked_index_status(config: ProjectConfig, index: Any) -> str:
-    if not _index_matches_binding(config, index):
+    try:
+        indexed = _validated_index_documents(config, index)
+    except ValueError:
         return "invalid"
-
-    documents = index.get("documents")
-    if not isinstance(documents, list) or not isinstance(index.get("chunks"), list):
-        return "invalid"
-    indexed = {}
-    for document in documents:
-        if not isinstance(document, dict):
-            return "invalid"
-        path, digest = document.get("source_path"), document.get("content_hash")
-        if not isinstance(path, str) or not isinstance(digest, str) or path in indexed:
-            return "invalid"
-        indexed[path] = digest
 
     root = config.root.resolve()
     files = {path.relative_to(root).as_posix(): path for path in collect_project_files(config)}
@@ -432,12 +491,6 @@ def _checked_index_status(config: ProjectConfig, index: Any) -> str:
         text, truncated = _read_text(path)
         if truncated or indexed[relative] != content_hash(text):
             return "stale"
-    for chunk in index["chunks"]:
-        if not isinstance(chunk, dict):
-            return "invalid"
-        path = chunk.get("source_path")
-        if not isinstance(path, str) or path not in indexed or chunk.get("content_hash") != indexed[path]:
-            return "invalid"
     return "fresh"
 
 

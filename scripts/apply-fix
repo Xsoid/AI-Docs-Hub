@@ -187,13 +187,10 @@ def action_project_repair(project: str | None) -> dict[str, Any]:
     """
     config = validate_project(project)
     assert project is not None
-    from rag.lite import check_project_secrets  # noqa: PLC0415
+    from rag.lite import quarantine_index_sources  # noqa: PLC0415
     from rag.project_config_editor import exclude_project_paths  # noqa: PLC0415
 
-    secret_report = check_project_secrets(config)
-    blocked = secret_report.get("blocked", [])
-    paths = [str(item.get("source_path", "")) for item in blocked if isinstance(item, dict)]
-    excluded = exclude_project_paths(project, paths)
+    excluded = quarantine_index_sources(config, lambda paths: exclude_project_paths(project, paths))
 
     pages_result = command_result([sys.executable, str(ROOT / "scripts" / "generate-project-pages")], timeout=180)
     require_ok(pages_result, "failed to regenerate project pages during project repair")

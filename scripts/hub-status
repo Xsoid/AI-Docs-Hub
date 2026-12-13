@@ -381,6 +381,8 @@ def read_json_file(path: Path) -> tuple[dict[str, Any] | None, str | None]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except OSError as exc:
         return None, str(exc)
+    except UnicodeDecodeError:
+        return None, "invalid UTF-8 in JSON file"
     except json.JSONDecodeError as exc:
         return None, f"invalid JSON: {exc}"
     if not isinstance(data, dict):

@@ -87,7 +87,7 @@ Generated artifacts не редактируются вручную.
 | Команда | Назначение |
 | --- | --- |
 | `make index PROJECT=name` | Построить Lite RAG index одного проекта. |
-| `make reindex PROJECT=name` | Удалить существующий index и построить заново. |
+| `make reindex PROJECT=name` | Пересобрать и атомарно заменить индекс; пригодный индекс при обычном сбое сохраняется. |
 | `python3.11 scripts/apply-fix --action rag.reindex --project name` | Allowlisted repair action: переиндексировать project namespace и регенерировать `llms*.txt`. |
 | `make index-all` | Индексировать все валидные project configs. |
 | `make watch PROJECT=name` | Следить за одним проектом, переиндексировать при изменениях и обновлять read-only Skill Intelligence audit. |

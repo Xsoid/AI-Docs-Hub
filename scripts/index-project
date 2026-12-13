@@ -33,7 +33,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Index project docs into local lite RAG storage.")
     parser.add_argument("--project", help="Project name from configs/projects")
     parser.add_argument("--all", action="store_true", help="Index all configured projects")
-    parser.add_argument("--reindex", action="store_true", help="Delete existing project index before writing")
+    parser.add_argument("--reindex", action="store_true", help="Rebuild and atomically replace the project index")
     args = parser.parse_args()
 
     if not args.project and not args.all:

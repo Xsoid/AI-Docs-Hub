@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 import tempfile
 import threading
 import unittest
@@ -12,7 +13,7 @@ from unittest.mock import patch
 
 from mcp.server import McpServer
 from rag.config import HUB_ROOT, ProjectConfig
-from rag.lite import build_index, check_project_secrets, read_project_doc, search_index
+from rag.lite import build_index, check_project_secrets, load_index, read_project_doc, search_index
 
 
 class IndexPublicationTest(unittest.TestCase):
@@ -31,6 +32,7 @@ class IndexPublicationTest(unittest.TestCase):
             [], HUB_ROOT / "configs/projects/example.yaml", {}, 1,
         )
         self.storage = base / "index"
+        stack.enter_context(patch.dict(os.environ, {"MCP_AUDIT_DIR": str(base / "audit")}))
         for target in ("rag.config.INDEX_DIR", "rag.lite.INDEX_DIR", "rag.logging.INDEX_DIR"):
             stack.enter_context(patch(target, self.storage))
         stack.enter_context(patch("rag.lite.get_project_config", return_value=self.config))
@@ -43,14 +45,18 @@ class IndexPublicationTest(unittest.TestCase):
         self.assertIn(marker, result["snippet"])
 
     def publication_scenario(self, *, break_atomicity: bool):
-        build_index(self.config)
+        old_index = build_index(self.config)
         self.document.write_text("# Handbook\n\nnewmarker\n")
+        expected = build_index(self.config)
+        self.index.write_text(json.dumps(old_index))
         paused = threading.Event()
         resume = threading.Event()
         errors = []
         replace = os.replace
 
         def pause_before_replace(src, dst):
+            candidate = json.loads(Path(src).read_text())
+            self.assertEqual({**candidate, "indexed_at": expected["indexed_at"]}, expected)
             if break_atomicity:
                 data = Path(src).read_text()
                 Path(dst).write_text(data[:17])
@@ -70,12 +76,14 @@ class IndexPublicationTest(unittest.TestCase):
             thread.start()
             try:
                 self.assertTrue(paused.wait(5), "writer did not reach publication")
+                self.assertEqual(load_index(self.project), old_index)
                 self.assert_search_hit("originalmarker")
             finally:
                 resume.set()
                 thread.join(5)
                 self.assertFalse(thread.is_alive(), "writer did not finish")
                 self.assertEqual(errors, [])
+        self.assertEqual({**load_index(self.project), "indexed_at": expected["indexed_at"]}, expected)
         self.assert_search_hit("newmarker")
         self.assertEqual(search_index(self.project, "originalmarker")["results"], [])
 
@@ -83,7 +91,7 @@ class IndexPublicationTest(unittest.TestCase):
         self.publication_scenario(break_atomicity=False)
 
     def test_same_scenario_detects_partial_write(self):
-        with self.assertRaises(json.JSONDecodeError):
+        with self.assertRaisesRegex(ValueError, "Invalid project index"):
             self.publication_scenario(break_atomicity=True)
 
     def test_normal_publication_failures_preserve_previous_bytes(self):
@@ -164,6 +172,105 @@ class IndexPublicationTest(unittest.TestCase):
                     search_index(self.project, "originalmarker")
                 build_index(self.config, reindex=True)
                 self.assert_search_hit("originalmarker")
+
+    def assert_index_withdrawn(self):
+        self.assertFalse(self.index.exists())
+        with self.assertRaises(FileNotFoundError):
+            search_index(self.project, "originalmarker")
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "search_docs", "arguments": {"query": "originalmarker"}}}
+        reply = McpServer(active_project=self.project).handle_request(request)
+        self.assertTrue(reply["result"]["isError"])
+
+    def test_confirmed_block_withdraws_index_even_if_next_source_disappears(self):
+        later = self.document.with_name("z-later.md")
+        later.write_text("# Later\n\nsafemarker\n")
+        build_index(self.config)
+        real_read = Path.read_bytes
+
+        def read(path):
+            if path == later:
+                raise FileNotFoundError("source disappeared while scanning")
+            return real_read(path)
+
+        with patch("rag.lite.scan_text_for_secrets", return_value=[{"kind": "synthetic_block", "line": 1}]):
+            with patch.object(Path, "read_bytes", read):
+                with self.assertRaisesRegex(FileNotFoundError, "source disappeared"):
+                    build_index(self.config, reindex=True)
+        self.assert_index_withdrawn()
+        build_index(self.config)
+        self.assert_search_hit("originalmarker")
+
+    def test_repair_withdraws_before_excluding_and_keeps_index_unavailable_on_failure(self):
+        build_index(self.config)
+        fixture = runpy.run_path(str(HUB_ROOT / "scripts/apply-fix"))
+        action = fixture["action_project_repair"]
+        rebound = replace(self.config, exclude=["docs/README.md"])
+
+        def exclude(project, paths):
+            self.assertEqual((project, paths), (self.project, ["docs/README.md"]))
+            self.assertFalse(self.index.exists())
+            return paths
+
+        def run_action(argv, *, timeout):
+            if str(argv[1]).endswith("index-project"):
+                with patch("rag.lite.os.replace", side_effect=OSError("publication failed")):
+                    build_index(rebound, reindex=True)
+            return {"returncode": 0, "stdout": "", "stderr": ""}
+
+        with patch("rag.lite.scan_text_for_secrets", return_value=[{"kind": "synthetic_block", "line": 1}]):
+            with patch("rag.project_config_editor.exclude_project_paths", side_effect=exclude):
+                with patch.dict(action.__globals__, {"validate_project": lambda _: self.config, "command_result": run_action}):
+                    with self.assertRaisesRegex(OSError, "publication failed"):
+                        action(self.project)
+        self.assert_index_withdrawn()
+        build_index(rebound)
+        self.assertEqual(search_index(self.project, "originalmarker")["results"], [])
+
+    def test_inconsistent_index_is_rejected_without_consulting_source_bytes(self):
+        safe = self.document.with_name("safe.md")
+        safe.write_text("# Safe\n\nsafemarker\n")
+        index = build_index(self.config)
+        self.document.write_text("# Handbook\n\nupdatedmarker\n")
+        self.assert_search_hit("originalmarker")
+        for change in ("path", "digest", "missing_document", "missing_chunk"):
+            with self.subTest(change=change):
+                corrupted = json.loads(json.dumps(index))
+                if change == "path":
+                    corrupted["chunks"][0]["source_path"] = "docs/safe.md"
+                elif change == "digest":
+                    corrupted["chunks"][0]["content_hash"] = "0" * 64
+                elif change == "missing_document":
+                    corrupted["documents"].pop()
+                    corrupted["documents_count"] -= 1
+                else:
+                    corrupted["chunks"].pop()
+                    corrupted["chunks_count"] -= 1
+                self.index.write_text(json.dumps(corrupted))
+                with self.assertRaisesRegex(ValueError, "Invalid project index"):
+                    search_index(self.project, "originalmarker")
+
+    def test_interrupted_scan_without_block_preserves_old_index(self):
+        build_index(self.config)
+        original = self.index.read_bytes()
+        with patch("rag.lite._read_text", side_effect=FileNotFoundError("source disappeared")):
+            with self.assertRaisesRegex(FileNotFoundError, "source disappeared"):
+                build_index(self.config, reindex=True)
+        self.assertEqual(self.index.read_bytes(), original)
+        self.assert_search_hit("originalmarker")
+
+    def test_status_and_generated_page_handle_non_utf8_index(self):
+        build_index(self.config)
+        self.index.write_bytes(bytes([255, 254, 1]))
+        status = runpy.run_path(str(HUB_ROOT / "scripts/hub-status"))
+        diagnostics = status["rag_project_statuses"]
+        with patch.dict(diagnostics.__globals__, {"real_project_configs": lambda: [self.config]}):
+            projects, _, errors = diagnostics()
+        self.assertEqual(projects[0]["status"], "error")
+        self.assertIn("reindex", projects[0]["next_step"])
+        self.assertIn("UTF-8", errors[0]["message"])
+        pages = runpy.run_path(str(HUB_ROOT / "scripts/generate-project-pages"))
+        self.assertIsNone(pages["load_index_summary"](self.index))
 
     def test_index_for_previous_checkout_cannot_be_searched(self):
         build_index(self.config)

@@ -26,11 +26,11 @@ config = ProjectConfig(
     HUB_ROOT / "configs/projects/example.yaml", {}, 1,
 )
 
-def pause(config):
+def pause(config, **kwargs):
     print("scan", flush=True)
     if not sys.stdin.readline():
         raise RuntimeError("parent closed stdin")
-    return check_project_secrets(config)
+    return check_project_secrets(config, **kwargs)
 
 try:
     if mode == "pause":
